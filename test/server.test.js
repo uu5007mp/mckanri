@@ -128,6 +128,108 @@ test("新規作成と名前変更で既存ファイルを上書きしない", as
   assert.equal(fs.readFileSync(file("b.txt"), "utf8"), "b");
 });
 
+async function upload(params, body) {
+  const response = await fetch(
+    `${base}/api/upload?${new URLSearchParams(params)}`,
+    { method: "POST", headers: { cookie }, body },
+  );
+  return { status: response.status, body: await response.json() };
+}
+
+test("アップロードはサブフォルダを作り、確認なしに上書きしない", async () => {
+  const data = require("node:crypto").randomBytes(3 * 1024 * 1024);
+  const params = { path: "up", name: "sub/日本語 ファイル.bin" };
+  assert.equal((await upload(params, data)).status, 200);
+  const saved = file("up", "sub", "日本語 ファイル.bin");
+  assert.deepEqual(fs.readFileSync(saved), data);
+  assert.equal((await upload(params, "new")).status, 409);
+  assert.deepEqual(fs.readFileSync(saved), data);
+  assert.equal(
+    (await upload({ ...params, overwrite: "1" }, "new")).status,
+    200,
+  );
+  assert.equal(fs.readFileSync(saved, "utf8"), "new");
+  assert.equal((await upload({ name: "../../evil.txt" }, "x")).status, 400);
+  assert.equal(fs.readdirSync(file("up", "sub")).length, 1);
+});
+
+test("アップロードを中断すると書きかけが残らない", async () => {
+  const request = require("node:http").request(
+    `${base}/api/upload?path=up&name=partial.bin`,
+    { method: "POST", headers: { cookie, "content-length": 1000000 } },
+  );
+  request.on("error", () => {});
+  request.write("x".repeat(1000));
+  await until(
+    () => fs.readdirSync(file("up")).some((name) => /upload$/.test(name)),
+    "upload start",
+  );
+  request.destroy();
+  await until(
+    () => fs.readdirSync(file("up")).join() === "sub",
+    "partial cleanup",
+  );
+});
+
+test("複数のファイルをコピー・移動・削除できる", async () => {
+  fs.mkdirSync(file("many", "dest"), { recursive: true });
+  for (const name of ["1.txt", "2.txt"])
+    fs.writeFileSync(file("many", name), name);
+  const paths = ["many/1.txt", "many/2.txt"];
+  const transfer = (mode, to, items = paths) =>
+    call("POST", "/api/files/transfer", { mode, to, paths: items });
+
+  assert.equal((await transfer("copy", "many")).status, 200);
+  assert.equal(
+    fs.readFileSync(file("many", "1 - コピー.txt"), "utf8"),
+    "1.txt",
+  );
+  assert.equal((await transfer("move", "many/dest")).status, 200);
+  assert.deepEqual(fs.readdirSync(file("many", "dest")).sort(), [
+    "1.txt",
+    "2.txt",
+  ]);
+  // 1つでも重複があれば、何も動かさない
+  fs.writeFileSync(file("many", "1.txt"), "other");
+  fs.writeFileSync(file("many", "3.txt"), "3");
+  const conflict = await transfer("move", "many/dest", [
+    "many/3.txt",
+    "many/1.txt",
+  ]);
+  assert.equal(conflict.status, 409);
+  assert.equal(fs.existsSync(file("many", "3.txt")), true);
+  assert.equal((await transfer("move", "many/dest", ["many"])).status, 400);
+
+  await ok("POST", "/api/files/delete", {
+    paths: ["many/3.txt", "many/dest"],
+  });
+  assert.equal(fs.existsSync(file("many", "dest")), false);
+  for (const bad of [[""], ["."], ["../data"], []])
+    assert.equal(
+      (await call("POST", "/api/files/delete", { paths: bad })).status,
+      400,
+    );
+});
+
+test("選んだファイルをまとめてダウンロードできる", async () => {
+  const { url } = await ok("POST", "/api/archive", {
+    path: "",
+    names: ["many", "a.txt"],
+  });
+  const response = await fetch(base + url, { headers: { cookie } });
+  assert.match(response.headers.get("content-disposition"), /files\.tar\.gz/);
+  const tar = require("node:zlib").gunzipSync(
+    Buffer.from(await response.arrayBuffer()),
+  );
+  assert.ok(tar.includes("./a.txt"));
+  assert.ok(tar.includes("./many/1.txt"));
+  assert.equal(
+    (await call("POST", "/api/archive", { path: "", names: ["../data"] }))
+      .status,
+    400,
+  );
+});
+
 test("不正な設定を拒否する", async () => {
   for (const body of [
     { maxMemory: "lots" },

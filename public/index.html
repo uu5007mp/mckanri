@@ -22,7 +22,7 @@
   <section id="loginView" class="login-view" hidden>
     <form id="loginForm" class="login-card">
       <div class="brand">
-        <img src="/favicon.png" alt="" width="28" height="28" />
+        <svg class="cube" viewBox="0 0 24 26" aria-hidden="true"><path class="top" d="M12 0 24 6 12 12 0 6z" /><path class="left" d="M0 6l12 6v14L0 20z" /><path class="right" d="M24 6 12 12v14l12-6z" /></svg>
         <h1>mckanri</h1>
       </div>
       <label>管理パスワード<input id="passwordInput" type="password" autocomplete="current-password" autofocus required /></label>
@@ -32,51 +32,47 @@
     </form>
   </section>
 
-  <div id="appView" class="app-layout" hidden>
-    <aside class="sidebar">
-      <div class="brand">
-        <img src="/favicon.png" alt="" width="24" height="24" />
-        <h1>mckanri</h1>
+  <div id="appView" class="app" hidden>
+    <nav class="rail" aria-label="画面切り替え">
+      <h1>mckanri</h1>
+      <button class="tab-btn" data-tab="console" data-icon="console">コンソール</button>
+      <button class="tab-btn" data-tab="files" data-icon="folder">ファイル</button>
+      <button class="tab-btn" data-tab="backups" data-icon="chest">バックアップ</button>
+      <button class="tab-btn" data-tab="settings" data-icon="sliders">設定</button>
+      <button id="logoutBtn" class="logout" data-icon="exit">ログアウト</button>
+    </nav>
+
+    <header id="statusBox" class="server-bar" data-state="stopped">
+      <svg class="cube" viewBox="0 0 24 26" aria-hidden="true"><path class="top" d="M12 0 24 6 12 12 0 6z" /><path class="left" d="M0 6l12 6v14L0 20z" /><path class="right" d="M24 6 12 12v14l12-6z" /></svg>
+      <div class="server-text">
+        <strong id="statusText" role="status">読み込み中</strong>
+        <span id="statusMeta"></span>
       </div>
+      <div class="power-actions">
+        <button id="startBtn" class="primary">起動</button>
+        <button id="restartBtn" hidden>再起動</button>
+        <button id="stopBtn" class="danger" hidden>停止</button>
+      </div>
+      <div id="operationBar" class="bar" role="progressbar" aria-label="処理の進み具合" hidden><i></i></div>
+    </header>
 
-      <section class="server-status" aria-label="サーバー状態">
-        <div id="statusBox" class="status-box" data-state="stopped">
-          <strong id="statusText" role="status">読み込み中</strong>
-          <span id="statusMeta"></span>
-        </div>
-        <div class="power-actions">
-          <button id="startBtn" class="primary">起動</button>
-          <button id="restartBtn" hidden>再起動</button>
-          <button id="stopBtn" class="danger" hidden>停止</button>
-        </div>
-      </section>
-
-      <section class="players-section">
-        <h2>プレイヤー <span id="playersCount"></span></h2>
-        <div id="playersList" class="players-list"></div>
-      </section>
-
-      <button id="logoutBtn" class="quiet logout">ログアウト</button>
-    </aside>
-
-    <main class="main-content">
-      <nav class="tab-nav" aria-label="画面切り替え">
-        <button class="tab-btn" data-tab="console">コンソール</button>
-        <button class="tab-btn" data-tab="files">ファイル</button>
-        <button class="tab-btn" data-tab="backups">バックアップ</button>
-        <button class="tab-btn" data-tab="settings">設定</button>
-      </nav>
-
+    <main>
       <section id="tab-console" class="tab-content console" aria-label="コンソール">
-        <div class="log-frame">
-          <pre id="logs" class="logs" tabindex="0" aria-label="サーバーログ"></pre>
-          <button id="jumpBtn" class="jump" hidden>最新のログへ</button>
+        <div class="terminal">
+          <div class="log-frame">
+            <pre id="logs" class="logs" tabindex="0" aria-label="サーバーログ"></pre>
+            <button id="jumpBtn" class="jump" hidden>最新のログへ</button>
+          </div>
+          <form id="commandForm" class="console-input">
+            <span aria-hidden="true">&gt;</span>
+            <input id="commandInput" type="text" aria-label="コンソールコマンド" autocomplete="off" autocapitalize="off" spellcheck="false" />
+            <button type="submit">送信</button>
+          </form>
         </div>
-        <form id="commandForm" class="console-input">
-          <span aria-hidden="true">&gt;</span>
-          <input id="commandInput" type="text" aria-label="コンソールコマンド" autocomplete="off" autocapitalize="off" spellcheck="false" />
-          <button type="submit">送信</button>
-        </form>
+        <aside class="players">
+          <h2>プレイヤー <span id="playersCount"></span></h2>
+          <div id="playersList" class="players-list"></div>
+        </aside>
       </section>
 
       <section id="tab-files" class="tab-content" aria-label="ファイル">
@@ -84,15 +80,35 @@
           <div class="toolbar">
             <nav id="breadcrumbs" class="breadcrumbs" aria-label="現在のフォルダ"></nav>
             <div class="actions">
-              <button id="newFileBtn">新規ファイル</button>
-              <button id="newDirBtn">新規フォルダ</button>
-              <button id="uploadBtn" class="primary">アップロード</button>
+              <button id="newBtn" aria-haspopup="menu" data-icon="plus">新規</button>
+              <button id="uploadBtn" class="primary" aria-haspopup="menu" data-icon="up">アップロード</button>
               <input id="fileInput" type="file" multiple hidden />
+              <input id="folderInput" type="file" webkitdirectory hidden />
             </div>
           </div>
-          <div id="fileList" class="list"></div>
-          <p class="hint drop-hint">ファイルをこの画面にドラッグしてもアップロードできます。</p>
-          <div class="drop-overlay" aria-hidden="true">ドロップしてアップロード</div>
+          <div class="file-panel">
+            <div class="file-tools">
+              <input id="fileFilter" type="search" placeholder="このフォルダ内を絞り込み" aria-label="このフォルダ内を絞り込み" />
+              <span id="fileSummary" class="hint"></span>
+              <div id="selectionBar" class="selection-bar" role="toolbar" aria-label="選択中の項目の操作" hidden>
+                <strong id="selectionText" role="status"></strong>
+                <button data-act="download" class="quiet">ダウンロード</button>
+                <button data-act="move" class="quiet">移動</button>
+                <button data-act="copy" class="quiet">コピー</button>
+                <button data-act="rename" class="quiet">名前変更</button>
+                <button data-act="delete" class="quiet danger">削除</button>
+                <button data-act="clear" class="quiet end">選択解除</button>
+              </div>
+            </div>
+            <div id="fileHead" class="file-row file-head">
+              <label class="pick"><input id="selectAll" type="checkbox" aria-label="すべて選択" /></label>
+              <button data-sort="name">名前</button>
+              <button data-sort="size" class="col-size">サイズ</button>
+              <button data-sort="modifiedAt" class="col-date">更新日時</button>
+            </div>
+            <div id="fileList" class="file-list"></div>
+            <div class="drop-overlay" aria-hidden="true"><span id="dropText"></span></div>
+          </div>
         </div>
         <div id="editorPanel" class="pane" hidden>
           <div class="toolbar">
@@ -191,10 +207,35 @@
       <input id="dialogInput" type="text" aria-labelledby="dialogTitle" autocomplete="off" spellcheck="false" />
       <div class="actions">
         <button type="button" id="dialogCancel">キャンセル</button>
+        <button type="button" id="dialogAlt" hidden></button>
         <button type="submit" id="dialogOk" value="ok"></button>
       </div>
     </form>
   </dialog>
+
+  <dialog id="picker" aria-labelledby="pickerTitle">
+    <h2 id="pickerTitle"></h2>
+    <nav id="pickerPath" class="breadcrumbs" aria-label="選択中のフォルダ"></nav>
+    <div id="pickerList" class="picker-list"></div>
+    <div class="actions">
+      <button type="button" id="pickerCancel">キャンセル</button>
+      <button type="button" id="pickerOk" class="primary"></button>
+    </div>
+  </dialog>
+
+  <div id="menu" class="menu" role="menu" hidden></div>
+
+  <section id="uploads" class="uploads" aria-label="アップロードの状況" hidden>
+    <header>
+      <strong id="uploadsTitle" role="status"></strong>
+      <button id="uploadsToggle" class="quiet" aria-expanded="true" aria-controls="uploadsList">隠す</button>
+      <button id="uploadsClose" class="quiet"></button>
+    </header>
+    <div id="uploadsBar" class="bar" role="progressbar" aria-label="全体の進み具合"><i></i></div>
+    <p id="uploadsMeta" class="hint"></p>
+    <div id="uploadsList" class="uploads-list"></div>
+  </section>
+
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
   <script src="/app.js"></script>

@@ -7,6 +7,8 @@ const fs = require("fs");
 const fsp = require("fs/promises");
 const path = require("path");
 const net = require("net");
+const zlib = require("zlib");
+const { Transform } = require("stream");
 const { pipeline } = require("stream/promises");
 const { spawn } = require("child_process");
 
@@ -76,6 +78,8 @@ const RESTART_WINDOW_MS = 10 * 60 * 1000;
 const RESTART_LIMIT = 3;
 const LOGIN_WINDOW_MS = 5 * 60 * 1000;
 const LOGIN_LIMIT = 10;
+const ARCHIVE_TOKEN_MS = 60 * 1000;
+const UPLOAD_IDLE_MS = 2 * 60 * 1000;
 const AUTO_BACKUP_PATTERN = /-auto(-\d+)?\.tar\.gz$/;
 
 const CONTENT_TYPES = {
@@ -102,6 +106,8 @@ let restartTimer = null;
 let autoRestarts = [];
 let lastAutoBackupAttempt = 0;
 const loginFailures = new Map();
+const archiveTokens = new Map();
+let progress = null;
 const sessions = new Map();
 const PLAYER_PROFILE_TTL_MS = 1000 * 60 * 10;
 const playerProfileCache = new Map();
@@ -268,6 +274,8 @@ async function getStatus() {
     pid: running ? minecraft.pid : null,
     startedAt: running ? startedAt : null,
     operation,
+    progress,
+    uploadLimit: MAX_UPLOAD_BYTES,
     restartPending: Boolean(restartTimer) && config.autoRestart,
     lastExit,
     config: publicConfig(config),
@@ -379,6 +387,7 @@ async function exclusive(name, action) {
     return await action();
   } finally {
     operation = null;
+    progress = null;
   }
 }
 
@@ -777,6 +786,41 @@ function spawnTar(args, cwd, stdio) {
   return { child, done };
 }
 
+// 通過したバイト数を、画面の進捗バー用に記録する
+function trackProgress(step, total) {
+  const state = { step, done: 0, total };
+  progress = state;
+  return new Transform({
+    transform(chunk, _encoding, callback) {
+      state.done += chunk.length;
+      callback(null, chunk);
+    },
+  });
+}
+
+async function estimateTarSize(directory, excluded) {
+  let total = 0;
+  const pending = [path.resolve(directory)];
+  while (pending.length) {
+    const current = pending.pop();
+    if (excluded.includes(current)) continue;
+    const entries = await fsp
+      .readdir(current, { withFileTypes: true })
+      .catch(() => []);
+    for (const entry of entries) {
+      const full = path.join(current, entry.name);
+      total += 512;
+      if (entry.isDirectory()) pending.push(full);
+      else if (entry.isFile()) {
+        const stat = await fsp.lstat(full).catch(() => null);
+        // tar は 512 バイト単位で詰める
+        if (stat) total += Math.ceil(stat.size / 512) * 512;
+      }
+    }
+  }
+  return total;
+}
+
 function isInside(parent, target) {
   const relative = path.relative(path.resolve(parent), path.resolve(target));
   return (
@@ -825,22 +869,35 @@ async function createArchive(config, kind = "") {
   const archivePath = path.join(config.backupDir, name);
   const partialPath = `${archivePath}.partial`;
 
-  const excludes = [".mckanri.pid", ".mckanri.stdin", "session.lock"];
+  const excludes = [
+    ".mckanri.pid",
+    ".mckanri.stdin",
+    "session.lock",
+    "*.mckanri-upload",
+  ];
   if (isInside(config.serverDir, config.backupDir)) {
     // バックアップの中に過去のバックアップを含めない
     const relative = toPosix(path.relative(config.serverDir, config.backupDir));
     if (relative) excludes.push(`./${relative}`);
     else excludes.push("./minecraft-*.tar.gz", "./minecraft-*.tar.gz.partial");
   }
+  const total = await estimateTarSize(config.serverDir, [
+    path.resolve(config.backupDir),
+  ]);
   // 標準出力経由にして、失敗した書きかけのファイルが一覧に残らないようにする
   const { child, done } = spawnTar(
-    [...excludes.flatMap((item) => ["--exclude", item]), "-czf", "-", "."],
+    [...excludes.flatMap((item) => ["--exclude", item]), "-cf", "-", "."],
     config.serverDir,
     ["ignore", "pipe", "pipe"],
   );
   try {
     await Promise.all([
-      pipeline(child.stdout, fs.createWriteStream(partialPath)),
+      pipeline(
+        child.stdout,
+        trackProgress("圧縮", total),
+        zlib.createGzip(),
+        fs.createWriteStream(partialPath),
+      ),
       done,
     ]);
     await fsp.rename(partialPath, archivePath);
@@ -925,6 +982,7 @@ async function restoreBackup(name) {
 
   // 展開に成功してから入れ替えるので、途中で失敗しても現在のデータは残る
   const suffix = Date.now();
+  const archiveSize = (await fsp.stat(archivePath)).size;
   const staging = `${serverDir}.restore-${suffix}`;
   const previous = `${serverDir}.old-${suffix}`;
   let safety = null;
@@ -937,7 +995,11 @@ async function restoreBackup(name) {
     ]);
     // tar の失敗理由を優先して返す
     const [, extracted] = await Promise.allSettled([
-      pipeline(fs.createReadStream(archivePath), child.stdin).catch((error) => {
+      pipeline(
+        fs.createReadStream(archivePath),
+        trackProgress("展開", archiveSize),
+        child.stdin,
+      ).catch((error) => {
         child.kill();
         throw error;
       }),
@@ -1126,104 +1188,176 @@ async function renamePath(fromPath, toPath) {
   return { renamed: from.relative, to: to.relative };
 }
 
-function parseMultipart(buffer, contentType) {
-  const boundaryMatch = /boundary=(?:(?:"([^"]+)")|([^;]+))/i.exec(
-    contentType || "",
-  );
-  if (!boundaryMatch)
-    throw Object.assign(new Error("multipart boundary is required"), {
-      status: 400,
-    });
-  const boundary = Buffer.from(`--${boundaryMatch[1] || boundaryMatch[2]}`);
-  const parts = [];
-  let cursor = buffer.indexOf(boundary);
-  while (cursor !== -1) {
-    cursor += boundary.length;
-    if (buffer.slice(cursor, cursor + 2).toString() === "--") break;
-    if (buffer.slice(cursor, cursor + 2).toString() === "\r\n") cursor += 2;
-    const headerEnd = buffer.indexOf(Buffer.from("\r\n\r\n"), cursor);
-    if (headerEnd === -1) break;
-    const headerText = buffer.slice(cursor, headerEnd).toString("utf8");
-    const next = buffer.indexOf(boundary, headerEnd + 4);
-    if (next === -1) break;
-    let data = buffer.slice(headerEnd + 4, next);
-    if (data.slice(-2).toString() === "\r\n") data = data.slice(0, -2);
-    const headers = Object.fromEntries(
-      headerText.split("\r\n").map((line) => {
-        const [key, ...rest] = line.split(":");
-        return [key.toLowerCase(), rest.join(":").trim()];
-      }),
-    );
-    parts.push({ headers, data });
-    cursor = next;
-  }
-  return parts;
+function requireNames(value) {
+  if (
+    !Array.isArray(value) ||
+    value.length === 0 ||
+    value.some((item) => typeof item !== "string" || !item)
+  )
+    throw httpError(400, "ファイルを選択してください");
+  return value;
 }
 
-function getMultipartFile(parts) {
-  for (const part of parts) {
-    const disposition = part.headers["content-disposition"] || "";
-    if (
-      !disposition.includes("filename=") &&
-      !disposition.includes("filename*=")
-    )
+async function deleteFiles(paths) {
+  const targets = await Promise.all(
+    requireNames(paths).map((item) => resolveServerPath(item)),
+  );
+  if (targets.some(({ relative }) => !relative))
+    throw httpError(400, "Cannot delete server root");
+  const failed = [];
+  for (const { target, relative } of targets)
+    await fsp
+      .rm(target, { recursive: true, force: true })
+      .catch((error) => failed.push(`${relative} (${error.code})`));
+  if (failed.length)
+    throw httpError(500, `削除できませんでした: ${failed.join(", ")}`);
+  return { deleted: targets.length };
+}
+
+function copyName(name, attempt) {
+  const { name: base, ext } = path.parse(name);
+  return `${base} - コピー${attempt > 1 ? ` ${attempt}` : ""}${ext}`;
+}
+
+async function transferFiles({ mode, paths, to }) {
+  if (mode !== "move" && mode !== "copy")
+    throw httpError(400, "mode must be move or copy");
+  const destination = await resolveServerPath(to);
+  const stat = await fsp.stat(destination.target).catch(() => null);
+  if (!stat?.isDirectory()) throw httpError(404, "移動先のフォルダがありません");
+
+  // 途中で止まらないよう、すべて確認してから実行する
+  const plan = [];
+  const conflicts = [];
+  const taken = new Set();
+  for (const item of requireNames(paths)) {
+    const source = await resolveServerPath(item);
+    if (!source.relative) throw httpError(400, "Invalid path");
+    if (!(await fsp.lstat(source.target).catch(() => null)))
+      throw httpError(404, `${source.relative} が見つかりません`);
+    if (isInside(source.target, destination.target))
+      throw httpError(400, "フォルダを自分自身の中には移動・コピーできません");
+    let name = path.basename(source.target);
+    const sameFolder = path.dirname(source.target) === destination.target;
+    if (sameFolder && mode === "move") continue;
+    const used = () =>
+      taken.has(name) || fs.existsSync(path.join(destination.target, name));
+    if (sameFolder) {
+      const original = name;
+      for (let i = 1; used(); i += 1) name = copyName(original, i);
+    } else if (used()) conflicts.push(name);
+    taken.add(name);
+    plan.push([source.target, path.join(destination.target, name)]);
+  }
+  if (conflicts.length)
+    throw httpError(409, `同じ名前が既に存在します: ${conflicts.join(", ")}`);
+
+  for (const [source, target] of plan) {
+    if (mode === "copy") {
+      await fsp.cp(source, target, { recursive: true, verbatimSymlinks: true });
       continue;
-    let originalName = "";
-    const encodedMatch = /filename\*=([^;]+)/i.exec(disposition);
-    if (encodedMatch?.[1]) {
-      const encoded = encodedMatch[1].trim().replace(/^"(.*)"$/, "$1");
-      const value = encoded.includes("''")
-        ? encoded.slice(encoded.indexOf("''") + 2)
-        : encoded;
-      try {
-        originalName = decodeURIComponent(value);
-      } catch {
-        originalName = value;
-      }
     }
-    if (!originalName) {
-      const filenameMatch = /filename="([^"]*)"|filename=([^;]+)/i.exec(
-        disposition,
-      );
-      originalName = filenameMatch?.[1] || filenameMatch?.[2] || "";
+    try {
+      await fsp.rename(source, target);
+    } catch (error) {
+      if (error.code !== "EXDEV") throw error;
+      // 別のディスクへは rename できない
+      await fsp.cp(source, target, { recursive: true, verbatimSymlinks: true });
+      await fsp.rm(source, { recursive: true, force: true });
     }
-    const normalizedName = originalName
-      .replace(/^"(.*)"$/, "$1")
-      .replace(/\\/g, "/");
-    const safeName = path.posix.basename(normalizedName);
-    const finalName = safeName || "upload.bin";
-    if (finalName === "." || finalName === "..")
-      throw Object.assign(new Error("Invalid upload filename"), {
-        status: 400,
-      });
-    return { originalName: finalName, data: part.data };
   }
-  throw Object.assign(new Error("Upload file is required"), { status: 400 });
+  return { count: plan.length };
 }
 
-async function uploadFile(req, relativeDir = "", options = {}) {
-  const raw = await readRawBody(req, MAX_UPLOAD_BYTES);
-  const { config, target: dir } = await resolveServerPath(relativeDir);
-  await fsp.mkdir(dir, { recursive: true });
-  const file = getMultipartFile(
-    parseMultipart(raw, req.headers["content-type"]),
-  );
-  const isJar = path.extname(file.originalName).toLowerCase() === ".jar";
-  const fileName = file.originalName;
-  const destination = path.join(dir, fileName);
-  const root = path.resolve(config.serverDir);
-  if (!path.resolve(destination).startsWith(root + path.sep))
-    throw Object.assign(new Error("Invalid upload path"), { status: 400 });
-  await fsp.writeFile(destination, file.data);
-  if (isJar && options.updateJarPath) {
-    config.jarPath = destination;
-    await saveConfig(config);
+async function prepareArchive({ path: folder, names }) {
+  const { target } = await resolveServerPath(folder);
+  for (const name of requireNames(names)) {
+    if (path.basename(name) !== name || name === "." || name === "..")
+      throw httpError(400, "Invalid path");
+    if (!(await fsp.lstat(path.join(target, name)).catch(() => null)))
+      throw httpError(404, `${name} が見つかりません`);
   }
-  return {
-    uploaded: path.relative(root, destination),
-    savedAs: fileName,
-    jarPath: isJar && options.updateJarPath ? destination : undefined,
-  };
+  const now = Date.now();
+  for (const [key, value] of archiveTokens)
+    if (value.expires < now) archiveTokens.delete(key);
+  const token = crypto.randomBytes(16).toString("hex");
+  archiveTokens.set(token, { target, names, expires: now + ARCHIVE_TOKEN_MS });
+  return { url: `/api/archive?token=${token}` };
+}
+
+async function sendArchive(res, token) {
+  const entry = archiveTokens.get(token);
+  if (!entry || entry.expires < Date.now())
+    throw httpError(404, "ダウンロードの期限が切れました。もう一度選んでください");
+  const base = entry.names.length === 1 ? entry.names[0] : "files";
+  const { child, done } = spawnTar(
+    ["-czf", "-", ...entry.names.map((name) => `./${name}`)],
+    entry.target,
+    ["ignore", "pipe", "pipe"],
+  );
+  res.writeHead(200, {
+    "content-type": "application/gzip",
+    "content-disposition": attachment(`${base}.tar.gz`),
+  });
+  try {
+    // 失敗したときに完了扱いにならないよう、tar の終了を確かめてから閉じる
+    await Promise.all([pipeline(child.stdout, res, { end: false }), done]);
+    res.end();
+  } catch {
+    child.kill();
+    res.destroy();
+  }
+}
+
+// 本文をメモリにためず、一時ファイルへ直接書き込む
+async function uploadFile(req, params) {
+  const name = params.get("name") || "";
+  if (!name) throw httpError(400, "name is required");
+  const tooLarge = () =>
+    httpError(
+      413,
+      `アップロードできるのは${Math.floor(MAX_UPLOAD_BYTES / 1024 / 1024)}MBまでです`,
+    );
+  if (Number(req.headers["content-length"]) > MAX_UPLOAD_BYTES)
+    throw tooLarge();
+  const { root, target } = await resolveServerPath(
+    [params.get("path"), name].filter(Boolean).join("/"),
+  );
+  if (target === root) throw httpError(400, "Invalid upload path");
+  const relative = toPosix(path.relative(root, target));
+  const existing = await fsp.stat(target).catch(() => null);
+  if (existing?.isDirectory())
+    throw httpError(409, `${relative} という名前のフォルダがあります`);
+  if (existing && params.get("overwrite") !== "1")
+    throw httpError(409, `${relative} は既に存在します`);
+
+  await fsp.mkdir(path.dirname(target), { recursive: true });
+  const temporary = `${target}.${crypto.randomBytes(4).toString("hex")}.mckanri-upload`;
+  let size = 0;
+  req.setTimeout(UPLOAD_IDLE_MS, () => req.destroy());
+  try {
+    await pipeline(
+      req,
+      new Transform({
+        transform(chunk, _encoding, callback) {
+          size += chunk.length;
+          if (size > MAX_UPLOAD_BYTES) callback(tooLarge());
+          else callback(null, chunk);
+        },
+      }),
+      fs.createWriteStream(temporary, { flags: "wx" }),
+    );
+    await fsp.rename(temporary, target);
+  } catch (error) {
+    await fsp.rm(temporary, { force: true }).catch(() => {});
+    throw error;
+  } finally {
+    req.setTimeout(0);
+  }
+  const isJar = path.extname(target).toLowerCase() === ".jar";
+  if (isJar && params.get("setJarPath") === "1")
+    await saveConfig({ ...(await loadConfig()), jarPath: target });
+  return { uploaded: relative, size };
 }
 
 function systemdUnit() {
@@ -1251,6 +1385,11 @@ async function serveStatic(req, res, pathname) {
   }
 }
 
+function attachment(fileName) {
+  const name = encodeURIComponent(fileName);
+  return `attachment; filename="${name}"; filename*=UTF-8''${name}`;
+}
+
 async function sendFile(res, target, headers) {
   const stat = await fsp.stat(target).catch(() => null);
   if (!stat || !stat.isFile()) throw httpError(404, "File not found");
@@ -1259,11 +1398,10 @@ async function sendFile(res, target, headers) {
     start: 0,
     end: Math.max(stat.size - 1, 0),
   });
-  const name = encodeURIComponent(path.basename(target));
   res.writeHead(200, {
     ...headers,
     "content-length": stat.size,
-    "content-disposition": `attachment; filename="${name}"; filename*=UTF-8''${name}`,
+    "content-disposition": attachment(path.basename(target)),
   });
   // ダウンロードを中断されても例外にしない
   await pipeline(stream, res).catch(() => res.destroy());
@@ -1397,15 +1535,17 @@ async function handleApi(req, res, pathname) {
   }
   if (req.method === "POST" && pathname === "/api/upload") {
     const url = new URL(req.url, `http://${req.headers.host}`);
-    return json(
-      res,
-      200,
-      await uploadFile(req, url.searchParams.get("path") || "", {
-        updateJarPath: ["1", "true"].includes(
-          String(url.searchParams.get("setJarPath") || "").toLowerCase(),
-        ),
-      }),
-    );
+    return json(res, 200, await uploadFile(req, url.searchParams));
+  }
+  if (req.method === "POST" && pathname === "/api/files/delete")
+    return json(res, 200, await deleteFiles((await readJson(req)).paths));
+  if (req.method === "POST" && pathname === "/api/files/transfer")
+    return json(res, 200, await transferFiles(await readJson(req)));
+  if (req.method === "POST" && pathname === "/api/archive")
+    return json(res, 200, await prepareArchive(await readJson(req)));
+  if (req.method === "GET" && pathname === "/api/archive") {
+    const url = new URL(req.url, `http://${req.headers.host}`);
+    return sendArchive(res, url.searchParams.get("token") || "");
   }
   if (req.method === "POST" && pathname === "/api/mkdir")
     return json(res, 200, await makeDirectory((await readJson(req)).path));
@@ -1441,6 +1581,9 @@ const server = http.createServer(async (req, res) => {
     json(res, error.status || 500, { error: error.message || "Server error" });
   }
 });
+
+// 既定の5分では、大きなファイルのアップロードが途中で切られる
+server.requestTimeout = 6 * 60 * 60 * 1000;
 
 ensureDataFiles().then(() => {
   server.listen(PORT, HOST, () =>

@@ -6,6 +6,8 @@ const crypto = require("crypto");
 const fs = require("fs");
 const fsp = require("fs/promises");
 const path = require("path");
+const net = require("net");
+const { pipeline } = require("stream/promises");
 const { spawn } = require("child_process");
 
 const ROOT = __dirname;
@@ -51,15 +53,37 @@ const DEFAULT_CONFIG = {
   maxMemory: "2G",
   backupDir: path.join(ROOT, "backups"),
   serverPort: "",
+  jvmArgs: [],
   extraArgs: [],
+  autoRestart: false,
+  autoBackupHours: 0,
+  maxAutoBackups: 7,
   adminPassword: process.env.MCKANRI_PASSWORD || "mckanri",
 };
+
+// 起動中でも安全に変更できる設定
+const LIVE_CONFIG_KEYS = new Set([
+  "adminPassword",
+  "autoRestart",
+  "autoBackupHours",
+  "maxAutoBackups",
+]);
+
+const LOG_TAIL_BYTES = 512 * 1024;
+const SAVE_TIMEOUT_MS = 60 * 1000;
+const RESTART_DELAY_MS = 5000;
+const RESTART_WINDOW_MS = 10 * 60 * 1000;
+const RESTART_LIMIT = 3;
+const LOGIN_WINDOW_MS = 5 * 60 * 1000;
+const LOGIN_LIMIT = 10;
+const AUTO_BACKUP_PATTERN = /-auto(-\d+)?\.tar\.gz$/;
 
 const CONTENT_TYPES = {
   ".html": "text/html; charset=utf-8",
   ".css": "text/css; charset=utf-8",
   ".js": "text/javascript; charset=utf-8",
   ".json": "application/json; charset=utf-8",
+  ".png": "image/png",
   ".svg": "image/svg+xml; charset=utf-8",
   ".jar": "application/java-archive",
   ".properties": "text/plain; charset=utf-8",
@@ -69,6 +93,15 @@ const CONTENT_TYPES = {
 
 let minecraft = null;
 let currentLogPath = null;
+let startedAt = null;
+let lastExit = null;
+let operation = null;
+let stopRequested = false;
+let shuttingDown = false;
+let restartTimer = null;
+let autoRestarts = [];
+let lastAutoBackupAttempt = 0;
+const loginFailures = new Map();
 const sessions = new Map();
 const PLAYER_PROFILE_TTL_MS = 1000 * 60 * 10;
 const playerProfileCache = new Map();
@@ -107,6 +140,7 @@ async function loadConfig() {
   const config = {
     ...DEFAULT_CONFIG,
     ...parsed,
+    jvmArgs: Array.isArray(parsed.jvmArgs) ? parsed.jvmArgs : [],
     extraArgs: Array.isArray(parsed.extraArgs) ? parsed.extraArgs : [],
   };
   if (process.env.MCKANRI_PASSWORD)
@@ -116,7 +150,12 @@ async function loadConfig() {
 
 async function saveConfig(config) {
   await fsp.mkdir(DATA_DIR, { recursive: true });
-  await fsp.writeFile(CONFIG_PATH, `${JSON.stringify(config, null, 2)}\n`);
+  // 書き込み中に落ちても設定が壊れないよう、別名で書いてから置き換える
+  const temporary = `${CONFIG_PATH}.tmp`;
+  await fsp.writeFile(temporary, `${JSON.stringify(config, null, 2)}\n`, {
+    mode: 0o600,
+  });
+  await fsp.rename(temporary, CONFIG_PATH);
 }
 
 function publicConfig(config) {
@@ -147,7 +186,11 @@ async function readRawBody(req, limit) {
 async function readJson(req) {
   const raw = await readRawBody(req, MAX_JSON_BYTES);
   if (raw.length === 0) return {};
-  return JSON.parse(raw.toString("utf8"));
+  try {
+    const body = JSON.parse(raw.toString("utf8"));
+    if (body && typeof body === "object") return body;
+  } catch { }
+  throw httpError(400, "Invalid JSON");
 }
 
 function parseCookies(req) {
@@ -205,15 +248,51 @@ function wait(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function consoleLogPath(config) {
+  return path.join(config.serverDir, "logs", "mckanri-console.log");
+}
+
+function resolveLogPath(config) {
+  if (currentLogPath) return currentLogPath;
+  const own = consoleLogPath(config);
+  return fs.existsSync(own)
+    ? own
+    : path.join(config.serverDir, "logs", "latest.log");
+}
+
 async function getStatus() {
   const config = await loadConfig();
+  const running = isRunning();
   return {
-    running: isRunning(),
-    pid: isRunning() ? minecraft.pid : null,
+    running,
+    pid: running ? minecraft.pid : null,
+    startedAt: running ? startedAt : null,
+    operation,
+    restartPending: Boolean(restartTimer) && config.autoRestart,
+    lastExit,
     config: publicConfig(config),
-    logPath:
-      currentLogPath || path.join(config.serverDir, "logs", "latest.log"),
+    logPath: resolveLogPath(config),
   };
+}
+
+function parseArgs(value, key) {
+  const args =
+    typeof value === "string" ? value.split(/\s+/).filter(Boolean) : value;
+  if (!Array.isArray(args) || args.some((item) => typeof item !== "string"))
+    throw httpError(400, `${key} must be an array or a space-separated string`);
+  return args;
+}
+
+function parseNumber(value, key, { min, max, integer = false }) {
+  const number = Number(value);
+  if (
+    !Number.isFinite(number) ||
+    number < min ||
+    number > max ||
+    (integer && !Number.isInteger(number))
+  )
+    throw httpError(400, `${key} must be between ${min} and ${max}`);
+  return number;
 }
 
 function validateConfig(input) {
@@ -226,27 +305,53 @@ function validateConfig(input) {
     "maxMemory",
     "backupDir",
   ]) {
-    if (typeof config[key] !== "string" || config[key].trim() === "") {
-      throw Object.assign(new Error(`${key} is required`), { status: 400 });
-    }
+    if (typeof config[key] !== "string" || config[key].trim() === "")
+      throw httpError(400, `${key} is required`);
     config[key] = config[key].trim();
   }
-  if (input.serverPort !== undefined) {
-    config.serverPort = String(input.serverPort).trim();
+  for (const key of ["minMemory", "maxMemory"]) {
+    if (!/^\d+[kmg]?$/i.test(config[key]))
+      throw httpError(400, `${key} は 2G や 512M の形式で指定してください`);
   }
-  if (typeof config.extraArgs === "string") {
-    config.extraArgs = config.extraArgs.split(/\s+/).filter(Boolean);
-  }
-  if (!Array.isArray(config.extraArgs)) {
-    throw Object.assign(
-      new Error("extraArgs must be an array or a space-separated string"),
-      { status: 400 },
-    );
-  }
-  if (typeof input.adminPassword === "string" && input.adminPassword.trim()) {
+  config.serverPort = String(config.serverPort ?? "").trim();
+  if (config.serverPort)
+    parseNumber(config.serverPort, "serverPort", {
+      min: 1,
+      max: 65535,
+      integer: true,
+    });
+  config.jvmArgs = parseArgs(config.jvmArgs, "jvmArgs");
+  config.extraArgs = parseArgs(config.extraArgs, "extraArgs");
+  config.autoRestart = config.autoRestart === true;
+  config.autoBackupHours = parseNumber(config.autoBackupHours, "autoBackupHours", {
+    min: 0,
+    max: 8760,
+  });
+  config.maxAutoBackups = parseNumber(config.maxAutoBackups, "maxAutoBackups", {
+    min: 0,
+    max: 10000,
+    integer: true,
+  });
+  if (typeof input.adminPassword === "string" && input.adminPassword.trim())
     config.adminPassword = input.adminPassword.trim();
-  }
   return config;
+}
+
+async function updateConfig(input) {
+  const current = await loadConfig();
+  const config = validateConfig({ ...current, ...input });
+  const needsStop = Object.keys(config).some(
+    (key) =>
+      !LIVE_CONFIG_KEYS.has(key) &&
+      JSON.stringify(config[key]) !== JSON.stringify(current[key]),
+  );
+  if (needsStop && (isRunning() || operation))
+    throw httpError(
+      409,
+      "起動中・処理中に変更できるのは、自動再起動・自動バックアップ・管理パスワードだけです。サーバーを停止してから保存してください",
+    );
+  await saveConfig(config);
+  return { config: publicConfig(config) };
 }
 
 async function initServer(acceptEula) {
@@ -261,56 +366,135 @@ async function initServer(acceptEula) {
   return { serverDir: config.serverDir, eulaPath };
 }
 
+function httpError(status, message) {
+  return Object.assign(new Error(message), { status });
+}
+
+// 起動・停止・バックアップ・復元が同時に走らないようにする
+async function exclusive(name, action) {
+  if (operation)
+    throw httpError(409, `${operation}の処理中です。完了してから実行してください`);
+  operation = name;
+  try {
+    return await action();
+  } finally {
+    operation = null;
+  }
+}
+
+async function rotateConsoleLog(logPath) {
+  await fsp.rename(logPath, `${logPath}.old`).catch((error) => {
+    // ログを退避できなくても、追記で起動を続ける
+    if (error.code !== "ENOENT")
+      console.error(`failed to rotate console log: ${error.message}`);
+  });
+}
+
 async function startServer() {
   if (isRunning()) return getStatus();
+  if (shuttingDown) throw httpError(503, "mckanri is shutting down");
+  cancelAutoRestart();
   const config = await loadConfig();
-  if (!fs.existsSync(config.jarPath)) {
-    throw Object.assign(
-      new Error(`Minecraft server jar not found: ${config.jarPath}`),
-      { status: 400 },
-    );
-  }
-  await fsp.mkdir(path.join(config.serverDir, "logs"), { recursive: true });
-  currentLogPath = path.join(config.serverDir, "logs", "latest.log");
-  const logStream = fs.createWriteStream(currentLogPath, { flags: "a" });
+  if (!fs.existsSync(config.jarPath))
+    throw httpError(400, `Minecraft server jar not found: ${config.jarPath}`);
+
+  const logPath = consoleLogPath(config);
+  await fsp.mkdir(path.dirname(logPath), { recursive: true });
+  await rotateConsoleLog(logPath);
+  const logStream = fs.createWriteStream(logPath, { flags: "a" });
+  logStream.on("error", (error) =>
+    console.error(`console log error: ${error.message}`),
+  );
+  currentLogPath = logPath;
+
   const args = [
     `-Xms${config.minMemory}`,
     `-Xmx${config.maxMemory}`,
+    ...config.jvmArgs,
     "-jar",
     config.jarPath,
     "nogui",
   ];
-  if (config.serverPort) {
-    args.push("--server-port", String(config.serverPort));
-  }
+  if (config.serverPort) args.push("--server-port", String(config.serverPort));
   args.push(...config.extraArgs);
-  minecraft = spawn(config.javaPath, args, {
+
+  const child = spawn(config.javaPath, args, {
     cwd: config.serverDir,
     stdio: ["pipe", "pipe", "pipe"],
     detached: false,
   });
-  minecraft.stdout.pipe(logStream, { end: false });
-  minecraft.stderr.pipe(logStream, { end: false });
-  await saveState({
-    pid: minecraft.pid,
-    startedAt: new Date().toISOString(),
-    logPath: currentLogPath,
-  });
-  minecraft.once("exit", async (code, signal) => {
-    logStream.write(
-      `\n[mckanri] server exited code=${code} signal=${signal}\n`,
-    );
-    logStream.end();
-    minecraft = null;
-    await saveState({
-      pid: null,
-      stoppedAt: new Date().toISOString(),
-      code,
-      signal,
-      logPath: currentLogPath,
+  // 終了直後の書き込みで EPIPE になっても管理ツールを落とさない
+  child.stdin.on("error", () => {});
+  try {
+    await new Promise((resolve, reject) => {
+      child.once("spawn", resolve);
+      child.once("error", reject);
     });
+  } catch (error) {
+    logStream.end(`[mckanri] failed to start: ${error.message}\n`);
+    throw httpError(
+      400,
+      error.code === "ENOENT"
+        ? `Javaコマンドが見つかりません: ${config.javaPath}`
+        : `サーバーを起動できませんでした: ${error.message}`,
+    );
+  }
+  child.on("error", (error) =>
+    console.error(`minecraft process error: ${error.message}`),
+  );
+
+  minecraft = child;
+  stopRequested = false;
+  startedAt = new Date().toISOString();
+  child.stdout.pipe(logStream, { end: false });
+  child.stderr.pipe(logStream, { end: false });
+  child.once("exit", (code, signal) => {
+    if (minecraft === child) minecraft = null;
+    startedAt = null;
+    const crashed = !stopRequested && code !== 0;
+    lastExit = { at: new Date().toISOString(), code, signal, crashed };
+    if (crashed) scheduleAutoRestart();
+    saveState({ pid: null, stoppedAt: lastExit.at, code, signal, logPath }).catch(
+      (error) => console.error(`failed to save state: ${error.message}`),
+    );
   });
+  child.once("close", (code, signal) => {
+    logStream.end(`\n[mckanri] server exited code=${code} signal=${signal}\n`);
+  });
+  await saveState({ pid: child.pid, startedAt, logPath }).catch((error) =>
+    console.error(`failed to save state: ${error.message}`),
+  );
   return getStatus();
+}
+
+function cancelAutoRestart() {
+  clearTimeout(restartTimer);
+  restartTimer = null;
+}
+
+function scheduleAutoRestart() {
+  cancelAutoRestart();
+  restartTimer = setTimeout(async () => {
+    restartTimer = null;
+    try {
+      if (isRunning() || shuttingDown) return;
+      if (operation) return scheduleAutoRestart();
+      const config = await loadConfig();
+      if (!config.autoRestart) return;
+      const now = Date.now();
+      autoRestarts = autoRestarts.filter((at) => now - at < RESTART_WINDOW_MS);
+      if (autoRestarts.length >= RESTART_LIMIT) {
+        console.error("auto restart stopped: the server keeps crashing");
+        return;
+      }
+      autoRestarts.push(now);
+      await exclusive("自動再起動", startServer);
+    } catch (error) {
+      console.error(`auto restart failed: ${error.message}`);
+      // 一時的な失敗なら、上限回数まで再試行する
+      if (!isRunning() && !shuttingDown) scheduleAutoRestart();
+    }
+  }, RESTART_DELAY_MS);
 }
 
 function isChildRunning(child) {
@@ -341,7 +525,9 @@ function waitForExit(child, timeoutMs) {
 }
 
 async function stopServer() {
+  cancelAutoRestart();
   if (!isRunning()) return getStatus();
+  stopRequested = true;
   const child = minecraft;
   try {
     child.stdin.write("stop\n");
@@ -374,34 +560,16 @@ function sendCommand(command) {
       status: 409,
     });
   const line = String(command || "").trim();
-  if (!line)
-    throw Object.assign(new Error("command is required"), { status: 400 });
+  if (!line) throw httpError(400, "command is required");
+  if (/[\r\n]/.test(line)) throw httpError(400, "command must be a single line");
+  // コンソールからの stop はクラッシュとして扱わない
+  if (/^\/?stop$/i.test(line)) stopRequested = true;
   minecraft.stdin.write(`${line}\n`);
   return { sent: line };
 }
 
 function stripAnsi(str) {
   return String(str || "").replace(/\x1b\[[0-9;]*m|\[\d+m/g, "");
-}
-
-function parsePlayersFromLine(rawLine) {
-  const line = stripAnsi(rawLine);
-  const patterns = [
-    /There are (\d+) of a max(?:imum)? of (\d+) players online:\s*(.*)$/,
-    /There are (\d+)\/(\d+) players online:\s*(.*)$/,
-  ];
-  for (const pattern of patterns) {
-    const match = line.match(pattern);
-    if (!match) continue;
-    const online = Number(match[1]);
-    const max = Number(match[2]);
-    const players = String(match[3] || "")
-      .split(",")
-      .map((name) => stripAnsi(name).trim())
-      .filter(Boolean);
-    return { online, max, players };
-  }
-  return null;
 }
 
 function normalizeUuid(uuidWithoutHyphen) {
@@ -467,19 +635,6 @@ async function fetchMojangProfile(name) {
   return result;
 }
 
-async function readLogRange(logPath, start, end) {
-  if (end <= start) return "";
-  const size = end - start;
-  const handle = await fsp.open(logPath, "r");
-  try {
-    const buffer = Buffer.alloc(size);
-    const { bytesRead } = await handle.read(buffer, 0, size, start);
-    return buffer.subarray(0, bytesRead).toString("utf8");
-  } finally {
-    await handle.close();
-  }
-}
-
 function writeVarInt(val) {
   const bytes = [];
   let uval = val >>> 0;
@@ -495,7 +650,6 @@ function writeVarInt(val) {
 
 function pingMinecraft(host, port, timeoutMs = 3000) {
   return new Promise((resolve, reject) => {
-    const net = require("net");
     const socket = net.createConnection({ host, port, timeout: timeoutMs });
 
     socket.on('timeout', () => {
@@ -506,6 +660,8 @@ function pingMinecraft(host, port, timeoutMs = 3000) {
     socket.on('error', (err) => {
       reject(err);
     });
+
+    socket.on("close", () => reject(new Error("Connection closed")));
 
     socket.once('connect', () => {
       const hostBuf = Buffer.from(host, 'utf8');
@@ -545,12 +701,20 @@ function pingMinecraft(host, port, timeoutMs = 3000) {
   });
 }
 
+async function getServerPort(config) {
+  if (config.serverPort) return Number(config.serverPort);
+  const properties = await fsp
+    .readFile(path.join(config.serverDir, "server.properties"), "utf8")
+    .catch(() => "");
+  return Number(/^server-port\s*=\s*(\d+)/m.exec(properties)?.[1]) || 25565;
+}
+
 async function getOnlinePlayers() {
   if (!isRunning()) return { online: 0, max: null, players: [] };
   const config = await loadConfig();
-  const port = Number(config.serverPort) || 25565;
+  const port = await getServerPort(config);
   try {
-    const slp = await pingMinecraft("0.0.0.0", port);
+    const slp = await pingMinecraft("127.0.0.1", port);
     const online = slp.players?.online || 0;
     const max = slp.players?.max || 0;
     const sample = slp.players?.sample || [];
@@ -565,75 +729,242 @@ async function getOnlinePlayers() {
   }
 }
 
-const LOG_FILTER_PATTERNS = [
-  /There are \d+ of a max(?:imum)? of \d+ players online:/,
-  /There are \d+\/\d+ players online:/,
-];
-
-function shouldFilterLogLine(line) {
-  return LOG_FILTER_PATTERNS.some((pattern) => pattern.test(line));
-}
-
 async function readLogs(lines) {
-  const status = await getStatus();
-  if (!fs.existsSync(status.logPath)) return "";
-  const raw = await fsp.readFile(status.logPath, "utf8");
-  return raw
-    .split(/\r?\n/)
-    .filter((line) => !shouldFilterLogLine(line))
-    .slice(-lines)
-    .join("\n");
+  const count = Math.min(Math.max(Math.trunc(lines) || 120, 1), 5000);
+  const { logPath } = await getStatus();
+  const handle = await fsp.open(logPath, "r").catch((error) => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+  if (!handle) return "";
+  try {
+    // 巨大なログでも末尾だけを読む
+    const { size } = await handle.stat();
+    const start = Math.max(0, size - LOG_TAIL_BYTES);
+    const buffer = Buffer.alloc(size - start);
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, start);
+    const rows = stripAnsi(buffer.subarray(0, bytesRead).toString("utf8")).split(
+      /\r?\n/,
+    );
+    if (start > 0) rows.shift();
+    return rows.slice(-count).join("\n");
+  } finally {
+    await handle.close();
+  }
 }
 
-function runTar(args, cwd) {
-  return new Promise((resolve, reject) => {
-    const child = spawn("tar", args, {
-      cwd,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    let stderr = "";
-    child.stderr.on("data", (chunk) => {
-      stderr += chunk.toString("utf8");
-    });
+function spawnTar(args, cwd, stdio) {
+  const child = spawn("tar", args, {
+    cwd,
+    stdio,
+    env: { ...process.env, LC_ALL: "C" },
+  });
+  let stderr = "";
+  child.stderr.on("data", (chunk) => {
+    stderr = (stderr + chunk.toString("utf8")).slice(-4000);
+  });
+  const done = new Promise((resolve, reject) => {
     child.once("error", reject);
-    child.once("exit", (code) => {
-      if (code === 0) resolve();
-      else
-        reject(
-          Object.assign(new Error(stderr || `tar exited with code ${code}`), {
-            status: 500,
-          }),
-        );
+    child.once("close", (code) => {
+      // GNU tar はログなどが読み取り中に変化しただけでも 1 を返す
+      const onlyChanged =
+        code === 1 &&
+        /changed as we read it|removed before we read it/i.test(stderr);
+      if (code === 0 || onlyChanged) resolve();
+      else reject(httpError(500, stderr || `tar exited with code ${code}`));
     });
+  });
+  return { child, done };
+}
+
+function isInside(parent, target) {
+  const relative = path.relative(path.resolve(parent), path.resolve(target));
+  return (
+    relative === "" ||
+    (relative !== ".." &&
+      !relative.startsWith(`..${path.sep}`) &&
+      !path.isAbsolute(relative))
+  );
+}
+
+function waitForOutput(child, pattern, timeoutMs) {
+  return new Promise((resolve) => {
+    let buffer = "";
+    const finish = (found) => {
+      clearTimeout(timer);
+      child.stdout.removeListener("data", onData);
+      child.removeListener("exit", onExit);
+      resolve(found);
+    };
+    const onData = (chunk) => {
+      buffer = (buffer + chunk.toString("utf8")).slice(-8192);
+      if (pattern.test(buffer)) finish(true);
+    };
+    const onExit = () => finish(false);
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    child.stdout.on("data", onData);
+    child.once("exit", onExit);
   });
 }
 
-async function backupServer() {
-  const config = await loadConfig();
-  if (!fs.existsSync(config.serverDir))
-    throw Object.assign(
-      new Error(`Server directory not found: ${config.serverDir}`),
-      { status: 400 },
-    );
+async function createArchive(config, kind = "") {
   await fsp.mkdir(config.backupDir, { recursive: true });
+  // 前回の強制終了などで残った書きかけを片付ける
+  for (const entry of await fsp.readdir(config.backupDir)) {
+    if (/^minecraft-.*\.tar\.gz\.partial$/.test(entry))
+      await fsp.rm(path.join(config.backupDir, entry), { force: true });
+  }
   const stamp = new Date()
     .toISOString()
     .replace(/[-:]/g, "")
     .replace(/\.\d{3}Z$/, "Z");
-  const archivePath = path.join(config.backupDir, `minecraft-${stamp}.tar.gz`);
-  await runTar(
-    [
-      "--exclude",
-      ".mckanri.pid",
-      "--exclude",
-      ".mckanri.stdin",
-      "-czf",
-      archivePath,
-      ".",
-    ],
+  const base = `minecraft-${stamp}${kind ? `-${kind}` : ""}`;
+  let name = `${base}.tar.gz`;
+  for (let i = 2; fs.existsSync(path.join(config.backupDir, name)); i += 1)
+    name = `${base}-${i}.tar.gz`;
+  const archivePath = path.join(config.backupDir, name);
+  const partialPath = `${archivePath}.partial`;
+
+  const excludes = [".mckanri.pid", ".mckanri.stdin", "session.lock"];
+  if (isInside(config.serverDir, config.backupDir)) {
+    // バックアップの中に過去のバックアップを含めない
+    const relative = toPosix(path.relative(config.serverDir, config.backupDir));
+    if (relative) excludes.push(`./${relative}`);
+    else excludes.push("./minecraft-*.tar.gz", "./minecraft-*.tar.gz.partial");
+  }
+  // 標準出力経由にして、失敗した書きかけのファイルが一覧に残らないようにする
+  const { child, done } = spawnTar(
+    [...excludes.flatMap((item) => ["--exclude", item]), "-czf", "-", "."],
     config.serverDir,
+    ["ignore", "pipe", "pipe"],
   );
-  return { archivePath };
+  try {
+    await Promise.all([
+      pipeline(child.stdout, fs.createWriteStream(partialPath)),
+      done,
+    ]);
+    await fsp.rename(partialPath, archivePath);
+  } catch (error) {
+    child.kill();
+    await fsp.rm(partialPath, { force: true }).catch(() => {});
+    throw error;
+  }
+  return { name, archivePath };
+}
+
+async function backupServer(kind = "") {
+  const config = await loadConfig();
+  if (!fs.existsSync(config.serverDir))
+    throw httpError(400, `Server directory not found: ${config.serverDir}`);
+
+  const child = isRunning() ? minecraft : null;
+  let warning;
+  let result;
+  try {
+    if (child) {
+      // ワールドの書き込みを止め、保存を終えてから固める
+      const saved = waitForOutput(child, /Saved the (game|world)/i, SAVE_TIMEOUT_MS);
+      child.stdin.write("save-off\nsave-all flush\n");
+      if (!(await saved))
+        warning =
+          "ワールド保存の完了を確認できないままバックアップしました。内容が古い可能性があります";
+    }
+    result = await createArchive(config, kind);
+  } finally {
+    if (child && isChildRunning(child)) child.stdin.write("save-on\n");
+  }
+  return { ...result, warning };
+}
+
+async function pruneAutoBackups() {
+  const config = await loadConfig();
+  if (!config.maxAutoBackups) return;
+  const { backups } = await listBackups();
+  const old = backups
+    .filter((backup) => AUTO_BACKUP_PATTERN.test(backup.name))
+    .slice(config.maxAutoBackups);
+  for (const backup of old) await deleteBackup(backup.name);
+}
+
+async function runAutoBackup() {
+  if (!isRunning() || operation || shuttingDown) return;
+  const config = await loadConfig();
+  if (!config.autoBackupHours) return;
+  const interval = config.autoBackupHours * 60 * 60 * 1000;
+  const { backups } = await listBackups();
+  const newest = backups.find((backup) => AUTO_BACKUP_PATTERN.test(backup.name));
+  const last = Math.max(
+    newest ? Date.parse(newest.modifiedAt) : 0,
+    lastAutoBackupAttempt,
+  );
+  if (Date.now() - last < interval) return;
+  lastAutoBackupAttempt = Date.now();
+  const result = await exclusive("自動バックアップ", () => backupServer("auto"));
+  if (result.warning) console.warn(result.warning);
+  await pruneAutoBackups();
+}
+
+async function restoreBackup(name) {
+  if (isRunning())
+    throw httpError(409, "復元する前にサーバーを停止してください");
+  const config = await loadConfig();
+  const archivePath = backupPath(config, name);
+  if (!fs.existsSync(archivePath)) throw httpError(404, "File not found");
+  cancelAutoRestart();
+
+  const exists = fs.existsSync(config.serverDir);
+  const serverDir = exists
+    ? await fsp.realpath(config.serverDir)
+    : path.resolve(config.serverDir);
+  const backupDir = await fsp.realpath(config.backupDir);
+  if (isInside(serverDir, backupDir) || isInside(serverDir, ROOT))
+    throw httpError(
+      400,
+      "サーバーディレクトリの中にバックアップ先またはmckanri本体があるため復元できません。別の場所に設定してください",
+    );
+
+  // 展開に成功してから入れ替えるので、途中で失敗しても現在のデータは残る
+  const suffix = Date.now();
+  const staging = `${serverDir}.restore-${suffix}`;
+  const previous = `${serverDir}.old-${suffix}`;
+  let safety = null;
+  await fsp.mkdir(staging, { recursive: true });
+  try {
+    const { child, done } = spawnTar(["-xzf", "-"], staging, [
+      "pipe",
+      "ignore",
+      "pipe",
+    ]);
+    // tar の失敗理由を優先して返す
+    const [, extracted] = await Promise.allSettled([
+      pipeline(fs.createReadStream(archivePath), child.stdin).catch((error) => {
+        child.kill();
+        throw error;
+      }),
+      done,
+    ]);
+    if (extracted.status === "rejected") throw extracted.reason;
+    if ((await fsp.readdir(staging)).length === 0)
+      throw httpError(400, "バックアップの中身が空です");
+    if (exists) {
+      safety = await createArchive(config, "pre-restore");
+      await fsp.rename(serverDir, previous);
+    }
+    try {
+      await fsp.rename(staging, serverDir);
+    } catch (error) {
+      if (exists) await fsp.rename(previous, serverDir);
+      throw error;
+    }
+  } catch (error) {
+    await fsp.rm(staging, { recursive: true, force: true }).catch(() => {});
+    throw error;
+  }
+  let warning;
+  await fsp.rm(previous, { recursive: true, force: true }).catch(() => {
+    warning = `復元は完了しましたが、古いデータを削除できませんでした: ${previous}`;
+  });
+  return { restored: name, safetyBackup: safety?.name, warning };
 }
 
 async function listBackups() {
@@ -662,14 +993,25 @@ async function listBackups() {
   return { backups };
 }
 
+function backupPath(config, name) {
+  if (
+    typeof name !== "string" ||
+    !name.startsWith("minecraft-") ||
+    !name.endsWith(".tar.gz") ||
+    /[\\/]/.test(name)
+  )
+    throw httpError(400, "Invalid backup name");
+  return path.join(config.backupDir, name);
+}
+
 async function deleteBackup(name) {
-  if (!name.startsWith("minecraft-") || !name.endsWith(".tar.gz") || name.includes("/") || name.includes("\\")) {
-    throw Object.assign(new Error("Invalid backup name"), { status: 400 });
-  }
-  const config = await loadConfig();
-  const target = path.join(config.backupDir, name);
+  const target = backupPath(await loadConfig(), name);
   await fsp.rm(target, { force: true });
   return { deleted: name };
+}
+
+function toPosix(value) {
+  return value.split(path.sep).join("/");
 }
 
 async function resolveServerPath(relativePath = "") {
@@ -679,7 +1021,7 @@ async function resolveServerPath(relativePath = "") {
   if (target !== root && !target.startsWith(root + path.sep)) {
     throw Object.assign(new Error("Invalid path"), { status: 400 });
   }
-  return { config, root, target, relative: path.relative(root, target) };
+  return { config, root, target, relative: toPosix(path.relative(root, target)) };
 }
 
 async function listFiles(relativePath = "") {
@@ -690,10 +1032,11 @@ async function listFiles(relativePath = "") {
   const entries = await Promise.all(
     (await fsp.readdir(target)).map(async (name) => {
       const full = path.join(target, name);
-      const itemStat = await fsp.stat(full);
+      // リンク切れが1つあっても一覧全体を失敗させない
+      const itemStat = await fsp.stat(full).catch(() => fsp.lstat(full));
       return {
         name,
-        path: path.join(relative, name),
+        path: toPosix(path.join(relative, name)),
         type: itemStat.isDirectory() ? "directory" : "file",
         size: itemStat.size,
         modifiedAt: itemStat.mtime.toISOString(),
@@ -747,12 +1090,21 @@ async function readTextFile(relativePath) {
   return { path: relative, content: await fsp.readFile(target, "utf8") };
 }
 
-async function writeTextFile(relativePath, content = "") {
+async function writeTextFile(relativePath, content = "", createOnly = false) {
   const { target, relative } = await resolveServerPath(relativePath);
   if (!relative)
     throw Object.assign(new Error("File path is required"), { status: 400 });
   await fsp.mkdir(path.dirname(target), { recursive: true });
-  await fsp.writeFile(target, String(content), "utf8");
+  await fsp
+    .writeFile(target, String(content), {
+      encoding: "utf8",
+      flag: createOnly ? "wx" : "w",
+    })
+    .catch((error) => {
+      if (error.code === "EEXIST")
+        throw httpError(409, `${relative} は既に存在します`);
+      throw error;
+    });
   return { saved: relative };
 }
 
@@ -763,6 +1115,12 @@ async function renamePath(fromPath, toPath) {
     throw Object.assign(new Error("Source and destination are required"), {
       status: 400,
     });
+  const existing = await fsp.lstat(to.target).catch(() => null);
+  const source = await fsp.lstat(from.target).catch(() => null);
+  if (!source) throw httpError(404, "File not found");
+  // 大文字小文字だけの変更は、環境によって同じファイルを指すので許可する
+  if (existing && (existing.ino !== source.ino || existing.dev !== source.dev))
+    throw httpError(409, `${to.relative} は既に存在します`);
   await fsp.mkdir(path.dirname(to.target), { recursive: true });
   await fsp.rename(from.target, to.target);
   return { renamed: from.relative, to: to.relative };
@@ -875,7 +1233,7 @@ function systemdUnit() {
 async function serveStatic(req, res, pathname) {
   const requested = pathname === "/" ? "/index.html" : pathname;
   const filePath = path.normalize(path.join(PUBLIC_DIR, requested));
-  if (!filePath.startsWith(PUBLIC_DIR)) return text(res, 403, "Forbidden");
+  if (!filePath.startsWith(PUBLIC_DIR + path.sep)) return text(res, 403, "Forbidden");
   try {
     const data = await fsp.readFile(filePath);
     text(
@@ -893,14 +1251,50 @@ async function serveStatic(req, res, pathname) {
   }
 }
 
+async function sendFile(res, target, headers) {
+  const stat = await fsp.stat(target).catch(() => null);
+  if (!stat || !stat.isFile()) throw httpError(404, "File not found");
+  // 稼働中に伸び続けるログでも content-length を超えないよう範囲を固定する
+  const stream = fs.createReadStream(target, {
+    start: 0,
+    end: Math.max(stat.size - 1, 0),
+  });
+  const name = encodeURIComponent(path.basename(target));
+  res.writeHead(200, {
+    ...headers,
+    "content-length": stat.size,
+    "content-disposition": `attachment; filename="${name}"; filename*=UTF-8''${name}`,
+  });
+  // ダウンロードを中断されても例外にしない
+  await pipeline(stream, res).catch(() => res.destroy());
+}
+
+function recentLoginFailures(ip) {
+  const now = Date.now();
+  for (const [key, times] of loginFailures) {
+    const recent = times.filter((at) => now - at < LOGIN_WINDOW_MS);
+    if (recent.length) loginFailures.set(key, recent);
+    else loginFailures.delete(key);
+  }
+  return loginFailures.get(ip) || [];
+}
+
 async function handleLogin(req, res) {
+  const ip = req.socket.remoteAddress || "";
+  if (recentLoginFailures(ip).length >= LOGIN_LIMIT)
+    throw httpError(
+      429,
+      "ログイン失敗が続いたため一時的に制限しています。5分ほど待ってください",
+    );
   const config = await loadConfig();
   const body = await readJson(req);
   if (!timingSafeEqualString(body.password || "", config.adminPassword)) {
+    loginFailures.set(ip, [...recentLoginFailures(ip), Date.now()]);
     return json(res, 401, {
       error: `Password is incorrect. Current password source: ${passwordSource(config)}`,
     });
   }
+  loginFailures.delete(ip);
   const token = makeSession();
   res.writeHead(200, {
     "content-type": "application/json; charset=utf-8",
@@ -960,26 +1354,13 @@ async function handleApi(req, res, pathname) {
     const { target } = await resolveServerPath(
       url.searchParams.get("path") || "",
     );
-    const stat = await fsp.stat(target);
-    if (!stat.isFile())
-      throw Object.assign(new Error("File not found"), { status: 404 });
-    res.writeHead(200, {
+    return sendFile(res, target, {
       "content-type":
         CONTENT_TYPES[path.extname(target)] || "application/octet-stream",
-      "content-disposition": `attachment; filename="${encodeURIComponent(path.basename(target))}"`,
     });
-    return fs.createReadStream(target).pipe(res);
   }
-  if (req.method === "POST" && pathname === "/api/config") {
-    if (isRunning())
-      throw Object.assign(new Error("Stop the server before changing config"), {
-        status: 409,
-      });
-    const current = await loadConfig();
-    const config = validateConfig({ ...current, ...(await readJson(req)) });
-    await saveConfig(config);
-    return json(res, 200, { config: publicConfig(config) });
-  }
+  if (req.method === "POST" && pathname === "/api/config")
+    return json(res, 200, await updateConfig(await readJson(req)));
   if (req.method === "POST" && pathname === "/api/init")
     return json(
       res,
@@ -987,32 +1368,28 @@ async function handleApi(req, res, pathname) {
       await initServer(Boolean((await readJson(req)).acceptEula)),
     );
   if (req.method === "POST" && pathname === "/api/start")
-    return json(res, 200, await startServer());
+    return json(res, 200, await exclusive("起動", startServer));
   if (req.method === "POST" && pathname === "/api/stop")
-    return json(res, 200, await stopServer());
+    return json(res, 200, await exclusive("停止", stopServer));
   if (req.method === "POST" && pathname === "/api/restart")
-    return json(res, 200, await restartServer());
+    return json(res, 200, await exclusive("再起動", restartServer));
   if (req.method === "POST" && pathname === "/api/command")
     return json(res, 200, sendCommand((await readJson(req)).command));
   if (req.method === "POST" && pathname === "/api/backup")
-    return json(res, 200, await backupServer());
+    return json(res, 200, await exclusive("バックアップ", () => backupServer()));
+  if (req.method === "POST" && pathname === "/api/restore") {
+    const { file } = await readJson(req);
+    return json(res, 200, await exclusive("復元", () => restoreBackup(file)));
+  }
   if (req.method === "GET" && pathname === "/api/backups")
     return json(res, 200, await listBackups());
   if (req.method === "GET" && pathname === "/api/backup-dl") {
     const url = new URL(req.url, `http://${req.headers.host}`);
-    const name = url.searchParams.get("file") || "";
-    if (!name.startsWith("minecraft-") || !name.endsWith(".tar.gz") || name.includes("/") || name.includes("\\")) {
-      throw Object.assign(new Error("Invalid backup name"), { status: 400 });
-    }
-    const config = await loadConfig();
-    const target = path.join(config.backupDir, name);
-    const stat = await fsp.stat(target).catch(() => null);
-    if (!stat || !stat.isFile()) throw Object.assign(new Error("File not found"), { status: 404 });
-    res.writeHead(200, {
-      "content-type": "application/gzip",
-      "content-disposition": `attachment; filename="${encodeURIComponent(name)}"`,
-    });
-    return fs.createReadStream(target).pipe(res);
+    const target = backupPath(
+      await loadConfig(),
+      url.searchParams.get("file") || "",
+    );
+    return sendFile(res, target, { "content-type": "application/gzip" });
   }
   if (req.method === "DELETE" && pathname === "/api/backup") {
     const url = new URL(req.url, `http://${req.headers.host}`);
@@ -1034,7 +1411,7 @@ async function handleApi(req, res, pathname) {
     return json(res, 200, await makeDirectory((await readJson(req)).path));
   if (req.method === "PUT" && pathname === "/api/file") {
     const body = await readJson(req);
-    return json(res, 200, await writeTextFile(body.path, body.content));
+    return json(res, 200, await writeTextFile(body.path, body.content, body.createOnly === true));
   }
   if (req.method === "POST" && pathname === "/api/rename") {
     const body = await readJson(req);
@@ -1048,11 +1425,19 @@ async function handleApi(req, res, pathname) {
 }
 
 const server = http.createServer(async (req, res) => {
-  const { pathname } = new URL(req.url, `http://${req.headers.host}`);
   try {
+    let pathname;
+    try {
+      pathname = decodeURIComponent(
+        new URL(req.url, `http://${req.headers.host}`).pathname,
+      );
+    } catch {
+      return text(res, 400, "Bad request");
+    }
     if (pathname.startsWith("/api/")) await handleApi(req, res, pathname);
-    else await serveStatic(req, res, decodeURIComponent(pathname));
+    else await serveStatic(req, res, pathname);
   } catch (error) {
+    if (res.headersSent) return res.destroy();
     json(res, error.status || 500, { error: error.message || "Server error" });
   }
 });
@@ -1063,7 +1448,23 @@ ensureDataFiles().then(() => {
   );
 });
 
-process.on("SIGTERM", () => {
-  if (isRunning()) minecraft.stdin.write("stop\n");
-  server.close(() => process.exit(0));
-});
+setInterval(() => {
+  runAutoBackup().catch((error) =>
+    console.error(`auto backup failed: ${error.message}`),
+  );
+}, 60 * 1000).unref();
+
+// ワールドの保存が終わるまで待ってから終了する
+async function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  server.close();
+  try {
+    await stopServer();
+  } finally {
+    process.exit(0);
+  }
+}
+
+process.on("SIGTERM", shutdown);
+process.on("SIGINT", shutdown);

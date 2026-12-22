@@ -6,7 +6,8 @@
   "type": "commonjs",
   "scripts": {
     "start": "node server.js",
-    "check": "node --check server.js"
+    "check": "node --check server.js && node --check public/app.js",
+    "test": "node --test test/server.test.js"
   },
   "engines": {
     "node": ">=18"

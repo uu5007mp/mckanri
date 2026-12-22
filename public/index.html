@@ -19,163 +19,183 @@
 </head>
 
 <body>
-  <section id="loginView" class="login-view">
-    <form id="loginForm" class="card login-card">
-      <h1>mckanri</h1>
-      <p>
-        管理パスワードだけでログインします（ユーザー名は不要）。初期値は .env
-        / MCKANRI_PASSWORD、未設定なら mckanri です。
-      </p>
-      <p id="passwordSource" class="muted"></p>
-      <label>管理パスワード<input id="passwordInput" type="password" autocomplete="current-password" required /></label>
+  <section id="loginView" class="login-view" hidden>
+    <form id="loginForm" class="login-card">
+      <div class="brand">
+        <img src="/favicon.png" alt="" width="28" height="28" />
+        <h1>mckanri</h1>
+      </div>
+      <label>管理パスワード<input id="passwordInput" type="password" autocomplete="current-password" autofocus required /></label>
       <button type="submit" class="primary">ログイン</button>
-      <pre id="loginMessage" class="message small"></pre>
+      <p id="loginMessage" class="login-error" role="alert"></p>
+      <p id="passwordSource" class="hint"></p>
     </form>
   </section>
 
   <div id="appView" class="app-layout" hidden>
     <aside class="sidebar">
-      <div class="sidebar-brand">
+      <div class="brand">
+        <img src="/favicon.png" alt="" width="24" height="24" />
         <h1>mckanri</h1>
-        <div style="display: flex; align-items: center; gap: 8px;">
-          <p class="muted" style="margin: 0;">Minecraft Server Web Manager</p>
-          <img src="/favicon.png" alt="icon" style="width: 20px; height: 20px;" />
-        </div>
       </div>
 
-      <div class="sidebar-section">
-        <h2>サーバー状態</h2>
-        <div class="status-box">
-          <p id="statusText">読み込み中...</p>
+      <section class="server-status" aria-label="サーバー状態">
+        <div id="statusBox" class="status-box" data-state="stopped">
+          <strong id="statusText" role="status">読み込み中</strong>
+          <span id="statusMeta"></span>
         </div>
-        <div class="sidebar-actions">
+        <div class="power-actions">
           <button id="startBtn" class="primary">起動</button>
-          <button id="restartBtn">再起動</button>
-          <button id="stopBtn" class="danger">停止</button>
-          <button id="refreshBtn">状態更新</button>
+          <button id="restartBtn" hidden>再起動</button>
+          <button id="stopBtn" class="danger" hidden>停止</button>
         </div>
-      </div>
+      </section>
 
-      <div class="sidebar-section players-section">
-        <h2 id="playersText">参加中プレイヤー: 読み込み中...</h2>
+      <section class="players-section">
+        <h2>プレイヤー <span id="playersCount"></span></h2>
         <div id="playersList" class="players-list"></div>
-      </div>
+      </section>
 
-      <div class="sidebar-footer">
-        <button id="logoutBtn" class="secondary">ログアウト</button>
-      </div>
+      <button id="logoutBtn" class="quiet logout">ログアウト</button>
     </aside>
 
     <main class="main-content">
-      <nav class="tab-nav">
-        <button class="tab-btn active" data-tab="console">コンソール</button>
-        <button class="tab-btn" data-tab="files">ファイル管理</button>
-        <button class="tab-btn" data-tab="settings">設定とアップロード</button>
+      <nav class="tab-nav" aria-label="画面切り替え">
+        <button class="tab-btn" data-tab="console">コンソール</button>
+        <button class="tab-btn" data-tab="files">ファイル</button>
+        <button class="tab-btn" data-tab="backups">バックアップ</button>
+        <button class="tab-btn" data-tab="settings">設定</button>
       </nav>
 
-      <!-- コンソールタブ -->
-      <div id="tab-console" class="tab-content active">
-        <div class="tab-header">
-          <h2>コンソール</h2>
-          <button id="reloadLogsBtn">ログ更新</button>
+      <section id="tab-console" class="tab-content console" aria-label="コンソール">
+        <div class="log-frame">
+          <pre id="logs" class="logs" tabindex="0" aria-label="サーバーログ"></pre>
+          <button id="jumpBtn" class="jump" hidden>最新のログへ</button>
         </div>
-        <pre id="logs" class="logs"></pre>
-        <form id="commandForm" class="command-row console-input">
-          <span class="console-prompt">&gt;</span>
-          <input id="commandInput" placeholder="say hello / whitelist add player など" />
+        <form id="commandForm" class="console-input">
+          <span aria-hidden="true">&gt;</span>
+          <input id="commandInput" type="text" aria-label="コンソールコマンド" autocomplete="off" autocapitalize="off" spellcheck="false" />
           <button type="submit">送信</button>
         </form>
-      </div>
+      </section>
 
-      <!-- ファイル管理タブ -->
-      <div id="tab-files" class="tab-content">
-        <div class="tab-header">
-          <div>
-            <h2>ファイル管理</h2>
-            <p class="muted">
-              一覧から編集・リネーム・削除・ダウンロードできます。
-            </p>
+      <section id="tab-files" class="tab-content" aria-label="ファイル">
+        <div id="fileBrowser" class="pane">
+          <div class="toolbar">
+            <nav id="breadcrumbs" class="breadcrumbs" aria-label="現在のフォルダ"></nav>
+            <div class="actions">
+              <button id="newFileBtn">新規ファイル</button>
+              <button id="newDirBtn">新規フォルダ</button>
+              <button id="uploadBtn" class="primary">アップロード</button>
+              <input id="fileInput" type="file" multiple hidden />
+            </div>
           </div>
-          <div class="actions compact">
-            <button id="fileUpBtn">上へ</button>
-            <button id="newFileBtn">ファイル作成</button>
-            <button id="newDirBtn">フォルダ作成</button>
-          </div>
+          <div id="fileList" class="list"></div>
+          <p class="hint drop-hint">ファイルをこの画面にドラッグしてもアップロードできます。</p>
+          <div class="drop-overlay" aria-hidden="true">ドロップしてアップロード</div>
         </div>
-        <nav id="breadcrumbs" class="breadcrumbs"></nav>
-        <div id="dropZone" class="drop-zone">
-          <strong>ここにファイルをドラッグ&ドロップ</strong>
-          <span>または</span>
-          <form id="fileUploadForm" class="upload-row">
-            <input id="fileInput" type="file" required />
-            <button type="submit">選択して追加</button>
-          </form>
-        </div>
-        <div id="fileList" class="file-list table-like"></div>
-        <section id="editorPanel" class="editor-panel" hidden>
-          <div class="tab-header">
-            <h3 id="editorTitle">ファイル編集</h3>
-            <div class="actions compact">
-              <button id="saveFileBtn" class="primary">保存</button>
+        <div id="editorPanel" class="pane" hidden>
+          <div class="toolbar">
+            <h2 id="editorTitle" class="path"></h2>
+            <div class="actions">
+              <span id="editorState" class="hint"></span>
               <button id="closeEditorBtn">閉じる</button>
+              <button id="saveFileBtn" class="primary">保存</button>
             </div>
           </div>
-          <textarea id="fileEditor" spellcheck="false"></textarea>
-        </section>
-      </div>
+          <textarea id="fileEditor" spellcheck="false" aria-labelledby="editorTitle"></textarea>
+        </div>
+      </section>
 
-      <!-- 設定とアップロードタブ -->
-      <div id="tab-settings" class="tab-content">
-        <div class="settings-grid">
-          <form id="configForm" class="card-inner">
-            <h2>基本設定</h2>
-            <label>サーバーディレクトリ<input name="serverDir" required /></label>
-            <label>server.jar パス<input name="jarPath" required /></label>
-            <label>Javaコマンド<input name="javaPath" required /></label>
-            <div class="two">
-              <label>最小メモリ<input name="minMemory" required /></label>
-              <label>最大メモリ<input name="maxMemory" required /></label>
-            </div>
-            <label>ポート番号 (未入力で25565)<input name="serverPort" type="number" placeholder="25565" /></label>
-            <label>バックアップ先<input name="backupDir" required /></label>
-            <label>追加引数<input name="extraArgs" placeholder="例: --bonusChest" /></label>
-            <label>管理パスワード変更<input name="adminPassword" type="password" placeholder="変更するときだけ入力" /></label>
-            <button type="submit" class="primary">設定を保存</button>
-            <button type="button" id="initBtn">初期化 / EULA同意済みで作成</button>
-          </form>
-
-          <div class="card-inner">
-            <h2>サーバーファイルのアップロード</h2>
-            <p class="muted">
-              .jar ファイルは元のファイル名で保存され、設定の jarPath も更新されます。
-            </p>
-            <form id="jarUploadForm" class="upload-row">
-              <input id="jarFileInput" type="file" accept=".jar" required />
-              <button type="submit">jarアップロード</button>
-            </form>
-            <div class="actions compact">
-              <button id="systemdBtn">systemd設定表示</button>
-            </div>
-            <pre id="messageBox" class="message"></pre>
-          </div>
-
-          <div class="card-inner">
-            <h2>バックアップ管理</h2>
-            <p class="muted">
-              バックアップを作成したり、過去のバックアップをダウンロード・削除できます。
-            </p>
-            <div class="actions compact" style="margin-bottom: 12px;">
-              <button id="backupBtn" class="primary">バックアップ作成</button>
-              <button id="refreshBackupsBtn">一覧更新</button>
-            </div>
-            <div id="backupList" class="file-list table-like">
-              <!-- Backups will be loaded here -->
-            </div>
+      <section id="tab-backups" class="tab-content" aria-label="バックアップ">
+        <div class="toolbar">
+          <p id="backupPolicy" class="policy"></p>
+          <div class="actions">
+            <button id="backupBtn" class="primary">今すぐバックアップ</button>
           </div>
         </div>
-      </div>
+        <div id="backupList" class="list"></div>
+        <p class="hint">復元はサーバーの停止中にできます。復元前のデータは自動で保存されます。</p>
+      </section>
+
+      <section id="tab-settings" class="tab-content settings" aria-label="設定">
+        <section class="setup">
+          <h2>サーバーの準備</h2>
+          <div class="setup-row">
+            <div>
+              <h3>サーバー本体 (.jar)</h3>
+              <p class="hint">アップロードすると、起動に使うjarもこのファイルに切り替わります。</p>
+            </div>
+            <button id="jarUploadBtn" type="button">jarを選択</button>
+            <input id="jarFileInput" type="file" accept=".jar" hidden />
+          </div>
+          <div class="setup-row">
+            <div>
+              <h3>Minecraft EULA</h3>
+              <p class="hint"><a href="https://aka.ms/MinecraftEULA" target="_blank" rel="noopener">利用規約</a>への同意を記録します。初回の起動に必要です。</p>
+            </div>
+            <button id="initBtn" type="button">同意して作成</button>
+          </div>
+        </section>
+
+        <form id="configForm">
+          <p id="lockedNote" class="notice" hidden>サーバーの起動中は、灰色の項目を変更できません。</p>
+          <fieldset data-needs-stop>
+            <legend>場所</legend>
+            <label>サーバーディレクトリ<input name="serverDir" type="text" required /></label>
+            <label>jarファイル<input name="jarPath" type="text" required /></label>
+            <label>バックアップ先<input name="backupDir" type="text" required /></label>
+          </fieldset>
+          <fieldset data-needs-stop>
+            <legend>起動</legend>
+            <div class="columns">
+              <label>最小メモリ<input name="minMemory" type="text" placeholder="1G" required /></label>
+              <label>最大メモリ<input name="maxMemory" type="text" placeholder="2G" required /></label>
+              <label>ポート番号<input name="serverPort" type="number" min="1" max="65535" placeholder="server.properties の値" /></label>
+              <label>Javaコマンド<input name="javaPath" type="text" required /></label>
+            </div>
+            <label>JVM引数<input name="jvmArgs" type="text" placeholder="例: -XX:+UseG1GC" /></label>
+            <label>サーバー引数<input name="extraArgs" type="text" placeholder="例: --bonusChest" /></label>
+          </fieldset>
+          <fieldset>
+            <legend>自動化</legend>
+            <label class="check"><input name="autoRestart" type="checkbox" />異常終了したら自動で再起動する</label>
+            <div class="columns">
+              <label>自動バックアップの間隔（時間）<input name="autoBackupHours" type="number" min="0" max="8760" step="any" /><small>0で無効</small></label>
+              <label>自動バックアップの保持数<input name="maxAutoBackups" type="number" min="0" max="10000" /><small>0で無制限</small></label>
+            </div>
+          </fieldset>
+          <fieldset>
+            <legend>ログイン</legend>
+            <label>新しい管理パスワード<input name="adminPassword" type="password" autocomplete="new-password" placeholder="変更するときだけ入力" /></label>
+          </fieldset>
+          <div id="saveBar" class="save-bar" hidden>
+            <span>未保存の変更があります</span>
+            <button type="button" id="resetConfigBtn">元に戻す</button>
+            <button type="submit" class="primary">設定を保存</button>
+          </div>
+        </form>
+
+        <details id="systemdDetails">
+          <summary>systemdで常駐させる</summary>
+          <pre id="systemdOutput" class="code"></pre>
+        </details>
+      </section>
     </main>
   </div>
+
+  <dialog id="dialog" aria-labelledby="dialogTitle">
+    <form method="dialog">
+      <h2 id="dialogTitle"></h2>
+      <p id="dialogBody"></p>
+      <input id="dialogInput" type="text" aria-labelledby="dialogTitle" autocomplete="off" spellcheck="false" />
+      <div class="actions">
+        <button type="button" id="dialogCancel">キャンセル</button>
+        <button type="submit" id="dialogOk" value="ok"></button>
+      </div>
+    </form>
+  </dialog>
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
   <script src="/app.js"></script>
 </body>

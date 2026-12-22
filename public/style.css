@@ -1,58 +1,30 @@
 /* 銅ブロックが酸化していく色 (銅色から緑青) を基調にしたデザイン */
 :root {
-  color-scheme: light dark;
-  --bg: #e4ece8;
-  --surface: #fafcfb;
-  --hover: #edf3f0;
-  --text: #11231e;
-  --muted: #4d635b;
-  --line: #cad7d1;
-  --control: #7d938a;
-  --edge: #c3d1ca;
-  --rail: #16352e;
-  --rail-hover: #21483f;
-  --rail-text: #c4d9d1;
-  --patina: #1b6d5d;
-  --patina-hover: #14594b;
-  --patina-edge: #0d4036;
+  color-scheme: light;
+  --bg: #f3faf7;
+  --surface: #ffffff;
+  --hover: #eaf6f1;
+  --text: #17302a;
+  --muted: #526b62;
+  --line: #d5e6de;
+  --control: #7f9a90;
+  --edge: #d3e4dc;
+  --rail: #ddf3ea;
+  --rail-hover: #cbeadd;
+  --patina: #0c7f66;
+  --patina-hover: #0a7059;
+  --patina-edge: #075846;
   --on-patina: #ffffff;
-  --selected: #cfe5dd;
-  --copper: #b4592b;
-  --copper-soft: #f4e2d6;
-  --danger: #b0213c;
-  --danger-bg: #f9e6e9;
-  --danger-edge: #7a1528;
+  --selected: #d3f1e6;
+  --copper: #c4581c;
+  --copper-bright: #e2722e;
+  --copper-soft: #ffeadb;
+  --danger: #c2223f;
+  --danger-bg: #ffecef;
+  --danger-edge: #8c152c;
   --on-danger: #ffffff;
-  --shadow: 0 10px 32px rgb(10 32 26 / 0.24);
+  --shadow: 0 10px 32px rgb(20 80 62 / 0.18);
   --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "BIZ UDGothic", monospace;
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #0f1a17;
-    --surface: #172521;
-    --hover: #1e302b;
-    --text: #e2ede8;
-    --muted: #98ada5;
-    --line: #2a3e37;
-    --control: #5d766c;
-    --edge: #263933;
-    --rail: #0a1310;
-    --rail-hover: #172b25;
-    --rail-text: #a9c0b7;
-    --patina: #55b8a1;
-    --patina-hover: #6bcab4;
-    --patina-edge: #2f7c6a;
-    --on-patina: #06201a;
-    --selected: #20453b;
-    --copper: #e28d58;
-    --copper-soft: #3b271b;
-    --danger: #ff8a9b;
-    --danger-bg: #3a1d23;
-    --danger-edge: #a34d5b;
-    --on-danger: #2b070e;
-    --shadow: 0 10px 32px rgb(0 0 0 / 0.55);
-  }
 }
 
 * {
@@ -277,8 +249,8 @@ input[type="checkbox"] {
   /* 12pxごとに区切り、ブロックが積まれていくように見せる */
   background: repeating-linear-gradient(
     90deg,
-    var(--copper) 0 10px,
-    color-mix(in srgb, var(--copper) 78%, #000) 10px 12px
+    var(--copper-bright) 0 10px,
+    var(--copper) 10px 12px
   );
   clip-path: inset(0 100% 0 0);
 }
@@ -318,16 +290,16 @@ input[type="checkbox"] {
 }
 
 [data-state="running"] .cube {
-  --cube: #2f9a82;
+  --cube: #2bb594;
 }
 
 [data-state="busy"] .cube,
 .login-card .cube {
-  --cube: #c96a37;
+  --cube: #e5793a;
 }
 
 [data-state="crashed"] .cube {
-  --cube: #c22c48;
+  --cube: #dc3f5c;
 }
 
 /* ── ログイン ── */
@@ -381,7 +353,7 @@ input[type="checkbox"] {
   display: flex;
   flex-direction: column;
   padding: 0 0 12px;
-  color: var(--rail-text);
+  color: var(--text);
   background: var(--rail);
 }
 
@@ -392,7 +364,6 @@ input[type="checkbox"] {
   padding: 0 20px;
   font-size: 22px;
   letter-spacing: -0.02em;
-  color: #ffffff;
 }
 
 .rail button {
@@ -413,7 +384,6 @@ input[type="checkbox"] {
 }
 
 .rail button:focus-visible {
-  outline-color: #f0a878;
   outline-offset: -3px;
 }
 
@@ -423,12 +393,12 @@ input[type="checkbox"] {
 }
 
 .rail button[aria-current] {
-  color: #ffffff;
-  background: var(--rail-hover);
+  color: var(--patina);
+  background: var(--surface);
 }
 
 .rail button[aria-current] .icon {
-  color: #ec9a66;
+  color: var(--copper-bright);
 }
 
 .rail .logout {
@@ -525,7 +495,7 @@ main {
   color: var(--muted);
 }
 
-/* ── コンソール (明暗どちらでも黒基調) ── */
+/* ── コンソール ── */
 .tab-content.console {
   flex-direction: row;
   gap: 0;
@@ -533,13 +503,12 @@ main {
 }
 
 .terminal {
-  color-scheme: dark;
   display: flex;
   flex: 1;
   flex-direction: column;
   min-width: 0;
-  color: #d8e4df;
-  background: #0b1512;
+  background: var(--surface);
+  border-right: 1px solid var(--line);
 }
 
 .log-frame {
@@ -563,15 +532,15 @@ main {
 }
 
 .log-error {
-  color: #ff97a3;
+  color: var(--danger);
 }
 
 .log-warn {
-  color: #f2b76f;
+  color: #93500a;
 }
 
 .log-note {
-  color: #7fae9f;
+  color: var(--patina);
 }
 
 .jump {
@@ -585,12 +554,12 @@ main {
   align-items: center;
   padding-left: 24px;
   font-family: var(--mono);
-  background: #142520;
-  border-top: 2px solid #28443b;
+  background: var(--hover);
+  border-top: 2px solid var(--line);
 }
 
 .console-input:focus-within {
-  border-top-color: #e28d58;
+  border-top-color: var(--copper);
 }
 
 .console-input input:not([type="checkbox"]) {
@@ -599,19 +568,14 @@ main {
   min-height: 54px;
   margin: 0;
   font-family: var(--mono);
-  color: #ffffff;
   background: none;
   border: none;
-}
-
-.console-input input::placeholder {
-  color: #8fa89f;
 }
 
 .console-input button {
   align-self: stretch;
   padding: 0 24px;
-  color: #ffffff;
+  color: var(--patina);
   background: none;
   border: none;
   box-shadow: none;
@@ -622,7 +586,7 @@ main {
 }
 
 .console-input button:hover:not(:disabled) {
-  background: #28443b;
+  background: var(--selected);
 }
 
 .console-input button:focus-visible {
@@ -635,7 +599,6 @@ main {
   gap: 10px;
   width: 232px;
   padding: 18px 20px;
-  background: var(--surface);
 }
 
 .players h2 {
@@ -883,7 +846,7 @@ button.file-name .icon {
 
 button.file-name .icon-folder,
 .picker-list .icon-folder {
-  color: var(--copper);
+  color: var(--copper-bright);
 }
 
 .directory .file-name {
@@ -1307,7 +1270,7 @@ dialog {
 }
 
 dialog::backdrop {
-  background: rgb(6 20 16 / 0.6);
+  background: rgb(20 80 62 / 0.35);
 }
 
 dialog form,
@@ -1474,6 +1437,7 @@ dialog .actions {
 
   .terminal {
     min-height: 0;
+    border-right: none;
   }
 
   .logs {

@@ -20,6 +20,9 @@ let runningActions = 0;
 
 /* ── 共通 ── */
 
+// スリープ復帰後などに応答が来なくなっても、次の更新へ進めるようにする
+const POLL_TIMEOUT_MS = 10000;
+
 async function api(path, options = {}) {
   const isForm = options.body instanceof FormData;
   const response = await fetch(path, {
@@ -342,7 +345,9 @@ function renderStatus() {
 }
 
 async function loadStatus() {
-  latestStatus = await api("/api/status");
+  latestStatus = await api("/api/status", {
+    signal: AbortSignal.timeout(POLL_TIMEOUT_MS),
+  });
   renderStatus();
 }
 
@@ -412,7 +417,13 @@ $("#restartBtn").addEventListener("click", async (event) => {
 
 /* ── プレイヤー ── */
 
+let lastPlayers = "";
+
 function renderPlayers(count, online, rows) {
+  // 変化がなければ作り直さず、顔の画像のちらつきを防ぐ
+  const next = count + rows.map((row) => row.outerHTML).join("");
+  if (next === lastPlayers) return;
+  lastPlayers = next;
   $("#playersCount").textContent = count;
   $("#playersCount").dataset.online = online;
   $("#playersList").replaceChildren(...rows);
@@ -423,7 +434,11 @@ async function refreshPlayers() {
   if (!latestStatus?.running)
     return renderPlayers("", 0, [note("サーバー停止中")]);
   try {
-    const { online, max, players } = await api("/api/players");
+    const { online, max, players } = await api("/api/players", {
+      signal: AbortSignal.timeout(POLL_TIMEOUT_MS),
+    });
+    // 問い合わせている間に停止していたら、古い一覧を出さない
+    if (!latestStatus.running) return;
     renderPlayers(
       `${online} / ${max ?? "?"}`,
       online,
@@ -469,7 +484,9 @@ function scrollLogsToEnd() {
 }
 
 async function refreshLogs() {
-  const { logs: text } = await api("/api/logs?lines=500");
+  const { logs: text } = await api("/api/logs?lines=500", {
+    signal: AbortSignal.timeout(POLL_TIMEOUT_MS),
+  });
   if (text === lastLogs) return;
   lastLogs = text;
   const logs = $("#logs");
@@ -1798,8 +1815,18 @@ api("/api/session")
   });
 
 function poll(action, interval) {
-  const intervalMs = typeof interval === "function" ? interval() : interval;
-  setTimeout(async () => {
+  let timer;
+  let busy = false;
+  const schedule = () => {
+    timer = setTimeout(
+      tick,
+      typeof interval === "function" ? interval() : interval,
+    );
+  };
+  async function tick() {
+    if (busy) return;
+    busy = true;
+    clearTimeout(timer);
     if (!$("#appView").hidden && !document.hidden) {
       try {
         await action();
@@ -1812,8 +1839,14 @@ function poll(action, interval) {
         }
       }
     }
-    poll(action, interval);
-  }, intervalMs);
+    busy = false;
+    schedule();
+  }
+  // 別のタブから戻ったら、次の回を待たずに更新する
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) tick();
+  });
+  schedule();
 }
 
 // 停止中も見に行き、クラッシュや自動再起動を画面に反映する
@@ -1826,6 +1859,4 @@ poll(async () => {
   if (previousOperation && !latestStatus.operation) await refreshBackups();
   // 処理中は進み具合が分かるように、短い間隔で確かめる
 }, () => (runningActions || latestStatus?.operation ? 700 : 3000));
-poll(async () => {
-  if (latestStatus?.running) await refreshPlayers();
-}, 15000);
+poll(refreshPlayers, 3000);

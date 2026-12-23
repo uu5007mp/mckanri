@@ -40,6 +40,14 @@ async function ok(method, route, body) {
   return result.body;
 }
 
+const freePort = () =>
+  new Promise((resolve) => {
+    const probe = net.createServer().listen(0, "127.0.0.1", () => {
+      const { port } = probe.address();
+      probe.close(() => resolve(port));
+    });
+  });
+
 before(async () => {
   // 実際のサーバーデータに触れないよう、一時フォルダにコピーして動かす
   root = fs.mkdtempSync(path.join(os.tmpdir(), "mckanri-test-"));
@@ -49,12 +57,7 @@ before(async () => {
   );
   fs.mkdirSync(file(), { recursive: true });
   fs.writeFileSync(file("server.jar"), "jar");
-  const port = await new Promise((resolve) => {
-    const probe = net.createServer().listen(0, "127.0.0.1", () => {
-      const { port: free } = probe.address();
-      probe.close(() => resolve(free));
-    });
-  });
+  const port = await freePort();
   base = `http://127.0.0.1:${port}`;
   manager = spawn(
     process.execPath,
@@ -298,6 +301,41 @@ test("壊れたバックアップを復元しても現在のデータが残る",
     file: "minecraft-/../../x.tar.gz",
   });
   assert.equal(outside.status, 400);
+});
+
+test("プレイヤーの出入りがすぐ一覧に出る", async () => {
+  fs.writeFileSync(
+    file("server.properties"),
+    `server-port=${await freePort()}\n`,
+  );
+  await ok("POST", "/api/start");
+  const send = (command) => ok("POST", "/api/command", { command });
+  const names = async () => {
+    const { status, body } = await call("GET", "/api/players");
+    return status === 200 ? body.players.map(({ name }) => name).join() : null;
+  };
+  await until(async () => (await names()) === "", "ping");
+
+  // 顔の画像の問い合わせ (テストでは計4秒) を待たずに名前を返す
+  await send("join Alice");
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  const askedAt = Date.now();
+  assert.equal(await names(), "Alice");
+  assert.ok(Date.now() - askedAt < 1500, `${Date.now() - askedAt}ms`);
+  await until(
+    async () => (await ok("GET", "/api/players")).players[0].skinUrl,
+    "skin",
+  );
+
+  // 長さを表すバイトに「{」と同じ値が入っても読める
+  await send("packet 15750");
+  await send("join Bob");
+  await until(async () => (await names()) === "Alice,Bob", "long packet");
+
+  await send("leave Alice");
+  await until(async () => (await names()) === "Bob", "leave");
+  await ok("POST", "/api/stop");
+  fs.rmSync(file("server.properties"));
 });
 
 test("クラッシュ時だけ自動で再起動する", async () => {

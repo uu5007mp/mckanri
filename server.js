@@ -601,14 +601,25 @@ async function fetchJson(url, timeoutMs = 3000) {
   }
 }
 
-async function fetchMojangProfile(name) {
+// 名前はすぐ返し、顔の画像は裏で問い合わせて次回の更新から付ける
+function playerProfile(name) {
   const safeName = String(name || "").trim();
-  if (!safeName) return { name: "", uuid: null, skinUrl: null };
+  const base = { name: safeName, uuid: null, skinUrl: null };
+  if (!safeName) return base;
   const cacheKey = safeName.toLowerCase();
   const cached = playerProfileCache.get(cacheKey);
-  if (cached && cached.expiresAt > Date.now()) return { ...cached.value };
+  if (cached && cached.expiresAt > Date.now()) return cached.value;
+  // 期限切れなら前回の内容を出したまま問い合わせ直す
+  const value = cached?.value || base;
+  playerProfileCache.set(cacheKey, {
+    value,
+    expiresAt: Date.now() + PLAYER_PROFILE_TTL_MS,
+  });
+  fetchMojangProfile(safeName, cacheKey, base).catch(() => {});
+  return value;
+}
 
-  const base = { name: safeName, uuid: null, skinUrl: null };
+async function fetchMojangProfile(safeName, cacheKey, base) {
   const profile = await fetchJson(
     `https://api.mojang.com/users/profiles/minecraft/${encodeURIComponent(safeName)}`,
   );
@@ -657,6 +668,18 @@ function writeVarInt(val) {
   }
 }
 
+// 途中までしか届いていなければ null
+function readVarInt(buffer, offset) {
+  let value = 0;
+  for (let i = 0; i < 5; i += 1) {
+    if (offset + i >= buffer.length) return null;
+    const byte = buffer[offset + i];
+    value |= (byte & 0x7f) << (7 * i);
+    if (!(byte & 0x80)) return { value, end: offset + i + 1 };
+  }
+  throw new Error("Invalid VarInt");
+}
+
 function pingMinecraft(host, port, timeoutMs = 3000) {
   return new Promise((resolve, reject) => {
     const socket = net.createConnection({ host, port, timeout: timeoutMs });
@@ -692,20 +715,24 @@ function pingMinecraft(host, port, timeoutMs = 3000) {
     });
 
     let data = Buffer.alloc(0);
-    socket.on('data', (chunk) => {
+    socket.on("data", (chunk) => {
       data = Buffer.concat([data, chunk]);
-      const str = data.toString('utf8');
-      const start = str.indexOf('{');
-      const end = str.lastIndexOf('}');
-      if (start !== -1 && end !== -1 && end > start) {
-        try {
-          const parsed = JSON.parse(str.substring(start, end + 1));
-          socket.destroy();
-          resolve(parsed);
-        } catch (e) {
-          // incomplete
-        }
+      try {
+        // パケット長、パケットID、文字列長、JSON の順に並んでいる
+        const packetLength = readVarInt(data, 0);
+        if (!packetLength || data.length < packetLength.end + packetLength.value)
+          return;
+        const packetId = readVarInt(data, packetLength.end);
+        const textLength = readVarInt(data, packetId.end);
+        const body = data.subarray(
+          textLength.end,
+          textLength.end + textLength.value,
+        );
+        resolve(JSON.parse(body.toString("utf8")));
+      } catch (error) {
+        reject(error);
       }
+      socket.destroy();
     });
   });
 }
@@ -727,10 +754,7 @@ async function getOnlinePlayers() {
     const online = slp.players?.online || 0;
     const max = slp.players?.max || 0;
     const sample = slp.players?.sample || [];
-    const players = await Promise.all(
-      sample.map((p) => fetchMojangProfile(p.name))
-    );
-    return { online, max, players };
+    return { online, max, players: sample.map((p) => playerProfile(p.name)) };
   } catch (error) {
     throw Object.assign(new Error("Failed to ping server: " + error.message), {
       status: 504,
